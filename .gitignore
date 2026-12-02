@@ -27,3 +27,4 @@ samples/
 .mcp-status.json
 .mcp-task-history.jsonl
 !sm6-to-sm5-shader-lab-0.1.2.vsix
+!vscode-extension/sm6-to-sm5-shader-lab-0.1.10.vsix

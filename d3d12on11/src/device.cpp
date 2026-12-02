@@ -145,6 +145,24 @@ HRESULT Device::Init(D3D_FEATURE_LEVEL minFeatureLevel) {
         D3D11_FEATURE_D3D11_OPTIONS1, &options1, sizeof(options1));
     if (SUCCEEDED(tiledResult)) tiledTier = options1.TiledResourcesTier;
     Log("Created D3D11 device at feature level %04x", fl);
+    Ptr<IDXGIDevice> dxgiDevice;
+    HRESULT adapterResult = d11->QueryInterface(
+        __uuidof(IDXGIDevice), reinterpret_cast<void**>(dxgiDevice.Put()));
+    if (SUCCEEDED(adapterResult)) {
+        Ptr<IDXGIAdapter> actualAdapter;
+        adapterResult = dxgiDevice->GetAdapter(actualAdapter.Put());
+        if (SUCCEEDED(adapterResult)) {
+            DXGI_ADAPTER_DESC desc{};
+            adapterResult = actualAdapter->GetDesc(&desc);
+            if (SUCCEEDED(adapterResult)) {
+                Log("D3D11 device bound to adapter '%ls' VendorId=0x%04x DeviceId=0x%04x LUID=%08lx:%08lx",
+                    desc.Description, desc.VendorId, desc.DeviceId,
+                    desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
+            }
+        }
+    }
+    if (FAILED(adapterResult))
+        Log("D3D11 device adapter identity query failed (0x%08lx)", adapterResult);
     Log("D3D11 tiled resources tier=%u feature-query=0x%08lx device2=%u context2=%u",
         tiledTier, tiledResult, d11_2 ? 1u : 0u, ctx2 ? 1u : 0u);
     return S_OK;
