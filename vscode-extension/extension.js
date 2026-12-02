@@ -31,6 +31,7 @@ function activate(context) {
     : undefined;
 
   const provider = new ShaderLabViewProvider(context, developmentRoot);
+  provider.startMcpStatusWatcher();
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(VIEW_ID, provider, {
       webviewOptions: { retainContextWhenHidden: true },
@@ -77,6 +78,13 @@ class ShaderLabViewProvider {
     }
     this.serverRoot = configuredServer?.root || context.globalState.get(SERVER_ROOT_KEY) || developmentRoot;
     this.serverEntry = this.serverRoot ? path.join(this.serverRoot, "dist", "index.js") : undefined;
+    this.mcpStatusWatcher = undefined;
+    this.mcpStatusRoot = undefined;
+    this.mcpStatusWarningShown = false;
+    this.mcpHistoryWarningShown = false;
+    this.mcpTaskHistoryCache = [];
+    this.mcpTaskHistorySignature = undefined;
+    context.subscriptions.push({ dispose: () => this.disposeMcpStatusWatcher() });
     viewProviders.add(this);
     context.subscriptions.push({ dispose: () => viewProviders.delete(this) });
   }
@@ -95,6 +103,7 @@ class ShaderLabViewProvider {
   }
 
   postStatus() {
+    this.startMcpStatusWatcher();
     if (!this.view) return;
     void this.view.webview.postMessage({
       command: "status",
@@ -109,6 +118,145 @@ class ShaderLabViewProvider {
         (folder) => this.serverRoot && path.resolve(folder.uri.fsPath) === this.serverRoot,
       ) === true,
     });
+  }
+
+  startMcpStatusWatcher() {
+    const root = this.serverRoot;
+    if (root === this.mcpStatusRoot) {
+      this.postMcpActivityFromDisk();
+      return;
+    }
+    this.disposeMcpStatusWatcher();
+    this.mcpStatusRoot = root;
+    this.mcpHistoryWarningShown = false;
+    this.mcpTaskHistoryCache = [];
+    this.mcpTaskHistorySignature = undefined;
+    if (!root || !fs.existsSync(root)) {
+      this.postMcpActivity(null);
+      return;
+    }
+
+    try {
+      this.mcpStatusWatcher = fs.watch(root, { persistent: false }, (_eventType, filename) => {
+        const changedFile = filename && filename.toString();
+        if (!changedFile || changedFile === ".mcp-status.json" || changedFile === ".mcp-task-history.jsonl") {
+          this.postMcpActivityFromDisk();
+        }
+      });
+      this.mcpStatusWatcher.on("error", (error) => {
+        if (!this.mcpStatusWarningShown) {
+          this.mcpStatusWarningShown = true;
+          const detail = error instanceof Error ? error.message : String(error);
+          void vscode.window.showWarningMessage(`Shader Lab: impossibile osservare il progresso MCP: ${detail}`);
+        }
+      });
+    } catch (error) {
+      if (!this.mcpStatusWarningShown) {
+        this.mcpStatusWarningShown = true;
+        const detail = error instanceof Error ? error.message : String(error);
+        void vscode.window.showWarningMessage(`Shader Lab: impossibile osservare il progresso MCP: ${detail}`);
+      }
+    }
+    this.postMcpActivityFromDisk();
+  }
+
+  disposeMcpStatusWatcher() {
+    if (this.mcpStatusWatcher) this.mcpStatusWatcher.close();
+    this.mcpStatusWatcher = undefined;
+    this.mcpStatusRoot = undefined;
+  }
+
+  postMcpActivityFromDisk() {
+    if (!this.serverRoot) {
+      this.postMcpActivity(null);
+      return;
+    }
+    const statusPath = path.join(this.serverRoot, ".mcp-status.json");
+    let status;
+    try {
+      status = JSON.parse(fs.readFileSync(statusPath, "utf8"));
+      if (!status || typeof status !== "object" || !Array.isArray(status.activeTasks)) {
+        throw new Error("Formato del file di stato MCP non valido.");
+      }
+    } catch (error) {
+      if (error && error.code === "ENOENT") {
+        this.postMcpActivity(null);
+        return;
+      }
+      if (!this.mcpStatusWarningShown) {
+        this.mcpStatusWarningShown = true;
+        const detail = error instanceof Error ? error.message : String(error);
+        void vscode.window.showWarningMessage(`Shader Lab: impossibile leggere il progresso MCP: ${detail}`);
+      }
+      this.postMcpActivity(null);
+      return;
+    }
+    this.postMcpActivity(status);
+  }
+
+  postMcpActivity(status) {
+    this.postPrecompileMessage({
+      command: "mcpActivity",
+      ...(status || {}),
+      completedTasks: this.readMcpTaskHistory(),
+    });
+  }
+
+  readMcpTaskHistory() {
+    if (!this.serverRoot) return [];
+    const historyPath = path.join(this.serverRoot, ".mcp-task-history.jsonl");
+    let stat;
+    try {
+      stat = fs.statSync(historyPath);
+    } catch (error) {
+      if (error && error.code === "ENOENT") {
+        this.mcpTaskHistoryCache = [];
+        this.mcpTaskHistorySignature = "missing";
+        return this.mcpTaskHistoryCache;
+      }
+      this.warnMcpHistoryRead(error);
+      return this.mcpTaskHistoryCache;
+    }
+
+    const signature = `${stat.size}:${stat.mtimeMs}`;
+    if (signature === this.mcpTaskHistorySignature) return this.mcpTaskHistoryCache;
+
+    try {
+      const contents = fs.readFileSync(historyPath, "utf8");
+      const lines = contents.split(/\r?\n/);
+      if (!contents.endsWith("\n")) lines.pop();
+      const entries = [];
+      for (const line of lines) {
+        if (!line) continue;
+        try {
+          const entry = JSON.parse(line);
+          if (!entry || typeof entry !== "object" ||
+              typeof entry.id !== "string" ||
+              typeof entry.tool !== "string" ||
+              !["succeeded", "failed", "incomplete"].includes(entry.outcome) ||
+              !Number.isFinite(entry.startedAt) ||
+              !Number.isFinite(entry.endedAt) ||
+              !Number.isFinite(entry.percent)) {
+            throw new Error("Formato record storico MCP non valido.");
+          }
+          entries.push(entry);
+        } catch (error) {
+          this.warnMcpHistoryRead(error);
+        }
+      }
+      this.mcpTaskHistoryCache = entries;
+      this.mcpTaskHistorySignature = signature;
+    } catch (error) {
+      this.warnMcpHistoryRead(error);
+    }
+    return this.mcpTaskHistoryCache;
+  }
+
+  warnMcpHistoryRead(error) {
+    if (this.mcpHistoryWarningShown) return;
+    this.mcpHistoryWarningShown = true;
+    const detail = error instanceof Error ? error.message : String(error);
+    void vscode.window.showWarningMessage(`Shader Lab: impossibile leggere lo storico MCP: ${detail}`);
   }
 
   async handleMessage(message) {
@@ -693,10 +841,23 @@ class ShaderLabViewProvider {
       <button id="mcp-live" class="live-control mcp-live unknown" data-action="openMcpServerOptions" type="button" title="Apri le stesse opzioni server MCP mostrate da MCP: List Servers"><span class="live-dot" aria-hidden="true"></span><span id="mcp-live-label" class="mcp-live-label" aria-live="polite">Live: stato non verificato</span></button>
       <button id="refresh" class="icon-button" title="Aggiorna stato" aria-label="Aggiorna stato">↻</button>
     </div>
+    <div id="mcp-activity" class="mcp-activity" hidden aria-live="polite">
+      <div class="mcp-activity-row">
+        <span id="mcp-activity-icon" class="mcp-activity-icon" aria-hidden="true"></span>
+        <span id="mcp-activity-label" class="mcp-activity-label">Inattivo</span>
+        <span id="mcp-activity-pct" class="mcp-activity-pct">0%</span>
+      </div>
+      <progress id="mcp-activity-bar" class="mcp-activity-bar" max="100" value="0"></progress>
+      <div class="mcp-activity-meta">
+        <span id="mcp-activity-eta">ETA: —</span>
+        <span id="mcp-activity-queue"></span>
+      </div>
+    </div>
     </header>
 
     <nav class="tab-bar" role="tablist" aria-label="Sezioni Shader Lab">
       <button class="tab-btn active" id="tab-shaderlab" role="tab" aria-selected="true" aria-controls="pane-shaderlab" data-tab="shaderlab"><span class="tab-tag">UNREAL · D3D12 → D3D11</span>Shader Lab</button>
+      <button class="tab-btn" id="tab-history" role="tab" aria-selected="false" aria-controls="pane-history" data-tab="history"><span class="tab-tag">ATTIVITÀ MCP</span>Esiti</button>
       <button class="tab-btn" id="tab-pix" role="tab" aria-selected="false" aria-controls="pane-pix" data-tab="pix"><span class="tab-tag">ANALISI LOCALE · D3D12</span>Cattura PIX</button>
     </nav>
 
@@ -706,8 +867,8 @@ class ShaderLabViewProvider {
           <span id="precompile-reopen-status" role="status" aria-live="polite">Job di precompilazione disponibile.</span>
           <button id="precompile-reopen-button" class="link-button" type="button">Mostra avanzamento</button>
         </div>
-      <section class="section">
-        <p class="section-label">Configurazione</p>
+      <details class="section section-disclosure">
+        <summary class="section-label">Configurazione</summary>
         <article class="dashboard-card">
           <span class="card-number">1</span>
           <div class="card-content"><h2>Seleziona progetto server</h2><p>Collega la cartella Shader Lab che contiene <code>dist\\index.js</code>.</p><button class="card-btn" data-action="configureMcp">Apri cartella</button></div>
@@ -720,10 +881,21 @@ class ShaderLabViewProvider {
           <span class="card-number">3</span>
           <div class="card-content"><h2>Precompila shader DXIL</h2><p>Compila candidati SM5 in una cartella di staging separata.</p><button id="start-precompile" class="card-btn" data-action="startPrecompile">Avvia precompilazione</button></div>
         </article>
-      </section>
+        <section class="section">
+          <p class="section-label">Stato toolchain</p>
+          <div class="toolchain-block">
+            <div class="kv"><span>Server entry</span><strong id="server-entry">Controllo…</strong></div>
+            <div class="kv"><span>Config MCP</span><strong id="mcp-config">Controllo…</strong></div>
+            <div class="kv"><span>Root progetto</span><strong id="server-root">Controllo…</strong></div>
+            <div class="kv"><span>Config profile</span><strong id="mcp-config-path">Controllo…</strong></div>
+            <div class="kv"><span>DXIL → SPIR-V</span><strong id="dxc-path">Autodiscovery</strong></div>
+            <div class="kv"><span>PowerShell</span><strong id="powershell-path">Autodiscovery</strong></div>
+          </div>
+        </section>
+      </details>
 
-      <section class="section">
-        <p class="section-label">Strumenti shader</p>
+      <details class="section section-disclosure">
+        <summary class="section-label">Strumenti shader</summary>
         <div class="button-grid">
           <button class="secondary" data-action="analyzeHlsl">Analizza sorgente HLSL</button>
           <button class="secondary" data-action="analyzeDxil">Analizza bytecode DXIL</button>
@@ -733,19 +905,7 @@ class ShaderLabViewProvider {
           <button class="secondary" data-action="compileSm5">Compila con FXC</button>
           <button class="secondary" data-action="checkToolchain">Controlla toolchain</button>
         </div>
-      </section>
-
-      <section class="section">
-        <p class="section-label">Stato toolchain</p>
-        <div class="toolchain-block">
-          <div class="kv"><span>Server entry</span><strong id="server-entry">Controllo…</strong></div>
-          <div class="kv"><span>Config MCP</span><strong id="mcp-config">Controllo…</strong></div>
-          <div class="kv"><span>Root progetto</span><strong id="server-root">Controllo…</strong></div>
-          <div class="kv"><span>Config profile</span><strong id="mcp-config-path">Controllo…</strong></div>
-          <div class="kv"><span>DXIL → SPIR-V</span><strong id="dxc-path">Autodiscovery</strong></div>
-          <div class="kv"><span>PowerShell</span><strong id="powershell-path">Autodiscovery</strong></div>
-        </div>
-      </section>
+      </details>
       </div>
 
       <section id="precompile-screen" class="precompile-screen" hidden aria-labelledby="precompile-title">
@@ -771,6 +931,19 @@ class ShaderLabViewProvider {
         <div class="precompile-actions">
           <button id="cancel-precompile" class="cancel-job" data-action="cancelPrecompile" disabled>Annulla</button>
           <button id="precompile-return" class="secondary" type="button">Torna al dashboard</button>
+        </div>
+      </section>
+    </div>
+
+    <div id="pane-history" class="tab-pane" role="tabpanel" aria-labelledby="tab-history">
+      <section class="section">
+        <p class="section-label">Riepilogo esiti MCP</p>
+        <div id="mcp-history-summary" class="mcp-history-summary" aria-live="polite"></div>
+      </section>
+      <section class="section">
+        <p class="section-label">Attività recenti</p>
+        <div id="mcp-history-list" class="mcp-history-list" aria-live="polite">
+          <p class="muted-copy">Nessuna attività MCP completata.</p>
         </div>
       </section>
     </div>

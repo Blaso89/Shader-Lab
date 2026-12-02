@@ -16,6 +16,7 @@ d3d12on11/src/*
 d3d12on11/tests/*
 !d3d12on11/tests/*.cpp
 samples/
+/build/
 
 *.wpix
 *.dxil
@@ -23,4 +24,6 @@ samples/
 *.bin
 *.log
 *.vsix
+.mcp-status.json
+.mcp-task-history.jsonl
 !sm6-to-sm5-shader-lab-0.1.2.vsix

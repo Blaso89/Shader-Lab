@@ -60,6 +60,12 @@
   let precompileAvailable = false;
   let precompileLogLines = [];
   let lastLoggedSettled = 0;
+  let precompileJobStartedAt = null;
+  let precompileLastTickAt = null;
+  let precompileVelocityMsPerItem = null; // EMA della velocità reale osservata in QUESTA run
+  let mcpActivityState = null;
+  const mcpTaskVelocity = new Map();
+  let mcpActivityTickTimer = null;
 
   if (precompileReopenButton) {
     precompileReopenButton.addEventListener("click", () => showPrecompileScreen(true));
@@ -79,6 +85,10 @@
     if (!message) return;
     if (message.command === "status") {
       handleStatus(message);
+      return;
+    }
+    if (message.command === "mcpActivity") {
+      handleMcpActivity(message.status === undefined ? message : message.status);
       return;
     }
     handlePrecompileMessage(message);
@@ -112,6 +122,181 @@
       element.textContent = ready ? "Server allineato" : message.serverReady ? "Server non associato" : "Server non compilato";
       element.className = "status " + (ready ? "ready" : "warning");
     });
+  }
+
+  function handleMcpActivity(status) {
+    const activeTasks = (status && Array.isArray(status.activeTasks)) ? status.activeTasks : [];
+    const now = performance.now();
+    const seenIds = new Set();
+    for (const task of activeTasks) {
+      seenIds.add(task.id);
+      const velocity = mcpTaskVelocity.get(task.id);
+      if (!velocity) {
+        mcpTaskVelocity.set(task.id, { lastProcessed: task.processed ?? 0, lastTickAt: now, msPerItem: null });
+      } else if (typeof task.processed === "number" && task.processed > velocity.lastProcessed) {
+        const deltaItems = task.processed - velocity.lastProcessed;
+        const deltaMs = now - velocity.lastTickAt;
+        if (deltaItems > 0 && deltaMs > 0) {
+          const sample = deltaMs / deltaItems;
+          velocity.msPerItem = velocity.msPerItem === null ? sample : velocity.msPerItem * 0.7 + sample * 0.3;
+        }
+        velocity.lastProcessed = task.processed;
+        velocity.lastTickAt = now;
+      }
+    }
+    for (const id of Array.from(mcpTaskVelocity.keys())) {
+      if (!seenIds.has(id)) mcpTaskVelocity.delete(id);
+    }
+    mcpActivityState = status;
+    renderMcpActivity();
+    renderMcpHistory();
+    if (activeTasks.length && !mcpActivityTickTimer) {
+      mcpActivityTickTimer = setInterval(renderMcpActivity, 1000);
+    } else if (!activeTasks.length && mcpActivityTickTimer) {
+      clearInterval(mcpActivityTickTimer);
+      mcpActivityTickTimer = null;
+    }
+  }
+
+  function renderMcpActivity() {
+    const activityEl = document.getElementById("mcp-activity");
+    const activityLabel = document.getElementById("mcp-activity-label");
+    const activityPct = document.getElementById("mcp-activity-pct");
+    const activityBar = document.getElementById("mcp-activity-bar");
+    const activityEta = document.getElementById("mcp-activity-eta");
+    const activityQueue = document.getElementById("mcp-activity-queue");
+    const activeTasks = (mcpActivityState && Array.isArray(mcpActivityState.activeTasks)) ? mcpActivityState.activeTasks : [];
+    if (!activeTasks.length) {
+      activityEl.hidden = true;
+      return;
+    }
+
+    activityEl.hidden = false;
+    const sorted = [...activeTasks].sort((a, b) => a.startedAt - b.startedAt);
+    const primary = sorted[0];
+    const others = sorted.slice(1);
+    const toolLabel = primary.tool.replaceAll("_", " ");
+    const detail = primary.currentItem || primary.detail;
+    activityLabel.textContent = detail ? `${toolLabel} · ${detail}` : toolLabel;
+
+    if (primary.total) {
+      const pct = Math.round((primary.processed / primary.total) * 100);
+      activityPct.textContent = pct + "%";
+      activityBar.max = primary.total;
+      activityBar.value = primary.processed;
+      const velocity = mcpTaskVelocity.get(primary.id);
+      if (velocity && velocity.msPerItem) {
+        const remaining = Math.max(0, primary.total - primary.processed) * velocity.msPerItem;
+        const s = Math.round(remaining / 1000);
+        activityEta.textContent = s < 60 ? `ETA: ~${s}s` : `ETA: ~${Math.floor(s / 60)}m ${s % 60}s`;
+      } else {
+        activityEta.textContent = `${primary.processed}/${primary.total}`;
+      }
+    } else if (primary.expectedDurationMs) {
+      const elapsed = Date.now() - primary.startedAt;
+      const pct = Math.min(96, Math.round((elapsed / primary.expectedDurationMs) * 100));
+      activityPct.textContent = pct + "%";
+      activityBar.max = 100;
+      activityBar.value = pct;
+      const remaining = Math.max(0, primary.expectedDurationMs - elapsed);
+      const s = Math.round(remaining / 1000);
+      activityEta.textContent = s < 60 ? `ETA: ~${s}s` : `ETA: ~${Math.floor(s / 60)}m ${s % 60}s`;
+      activityEl.classList.toggle("stalled", elapsed > primary.expectedDurationMs);
+    } else {
+      activityPct.textContent = "…";
+      activityBar.removeAttribute("value");
+      activityEta.textContent = "ETA: calcolo in corso (prima esecuzione)";
+    }
+
+    if (activityQueue) {
+      activityQueue.textContent = others.length ? `+${others.length} in corso` : "";
+    }
+  }
+
+  function renderMcpHistory() {
+    const summary = document.getElementById("mcp-history-summary");
+    const list = document.getElementById("mcp-history-list");
+    if (!summary || !list) return;
+
+    const entries = mcpActivityState && Array.isArray(mcpActivityState.completedTasks)
+      ? mcpActivityState.completedTasks
+      : [];
+    const counts = { succeeded: 0, failed: 0, incomplete: 0 };
+    for (const entry of entries) {
+      if (Object.prototype.hasOwnProperty.call(counts, entry.outcome)) counts[entry.outcome]++;
+    }
+
+    summary.replaceChildren();
+    for (const [outcome, label] of [
+      ["succeeded", "Riusciti"],
+      ["failed", "Falliti"],
+      ["incomplete", "Incompleti"],
+    ]) {
+      const card = document.createElement("div");
+      card.className = "mcp-history-count " + outcome;
+      const value = document.createElement("strong");
+      value.textContent = String(counts[outcome]);
+      const caption = document.createElement("span");
+      caption.textContent = label;
+      card.append(value, caption);
+      summary.append(card);
+    }
+
+    list.replaceChildren();
+    if (!entries.length) {
+      const empty = document.createElement("p");
+      empty.className = "muted-copy";
+      empty.textContent = "Nessuna attività MCP completata.";
+      list.append(empty);
+      return;
+    }
+
+    const labels = { succeeded: "Riuscito", failed: "Fallito", incomplete: "Incompleto" };
+    const sorted = [...entries].sort((a, b) => b.endedAt - a.endedAt);
+    for (const entry of sorted) {
+      const item = document.createElement("article");
+      item.className = "mcp-history-item " + (labels[entry.outcome] ? entry.outcome : "incomplete");
+
+      const heading = document.createElement("div");
+      heading.className = "mcp-history-heading";
+      const tool = document.createElement("strong");
+      tool.textContent = String(entry.tool || "Tool MCP").replaceAll("_", " ");
+      const outcome = document.createElement("span");
+      outcome.className = "mcp-history-outcome";
+      outcome.textContent = labels[entry.outcome] || "Incompleto";
+      heading.append(tool, outcome);
+      item.append(heading);
+
+      if (entry.detail) {
+        const detail = document.createElement("p");
+        detail.className = "mcp-history-detail";
+        detail.textContent = entry.detail;
+        item.append(detail);
+      }
+
+      const percent = Number.isFinite(entry.percent) ? Math.max(0, Math.min(100, entry.percent)) : 0;
+      const progress = document.createElement("progress");
+      progress.className = "mcp-history-progress";
+      progress.max = 100;
+      progress.value = percent;
+      progress.setAttribute("aria-label", `Esito ${labels[entry.outcome] || "Incompleto"}: ${percent}%`);
+      item.append(progress);
+
+      const meta = document.createElement("div");
+      meta.className = "mcp-history-meta";
+      const endedAt = new Date(entry.endedAt);
+      const time = document.createElement("time");
+      time.textContent = Number.isNaN(endedAt.getTime()) ? "" : endedAt.toLocaleString();
+      if (!Number.isNaN(endedAt.getTime())) time.dateTime = endedAt.toISOString();
+      const duration = Number.isFinite(entry.durationMs)
+        ? `${Math.max(0, Math.round(entry.durationMs / 1000))}s`
+        : "";
+      const result = document.createElement("span");
+      result.textContent = `${percent}%${duration ? ` · ${duration}` : ""}`;
+      meta.append(time, result);
+      item.append(meta);
+      list.append(item);
+    }
   }
 
   function setPrecompileRunning(running) {
@@ -256,10 +441,69 @@
           cancelled: "Annullato",
         };
         const current = message.currentFile ? `: ${message.currentFile}` : "";
-        precompileStatus.textContent = `${statuses[message.currentStatus] || "In elaborazione"}${current}`;
-        if (snapshotStatus) snapshotStatus.textContent = `Snapshot pronto: ${total} file acquisiti.`;
+        precompileStatus.textContent =
+          `${statuses[message.currentStatus] || "In elaborazione"}${current}`;
+        if (snapshotStatus) {
+          snapshotStatus.textContent = `Snapshot pronto: ${total} file acquisiti.`;
+        }
         setProgressBar(snapshotProgress, total, Math.max(1, total), false);
-        if (settled > lastLoggedSettled && message.latestResult) appendResult(message.latestResult);
+        if (settled > lastLoggedSettled && message.latestResult) {
+          appendResult(message.latestResult);
+        }
+
+        // --- NUOVO: barra attività persistente con % ed ETA reali ---
+        const now = performance.now();
+        if (precompileJobStartedAt === null) {
+          precompileJobStartedAt = now;
+          precompileLastTickAt = now;
+        } else if (settled > lastLoggedSettled) {
+          const deltaItems = settled - lastLoggedSettled;
+          const deltaMs = now - precompileLastTickAt;
+          if (deltaItems > 0 && deltaMs > 0) {
+            const sampleMsPerItem = deltaMs / deltaItems;
+            precompileVelocityMsPerItem =
+              precompileVelocityMsPerItem === null
+                ? sampleMsPerItem
+                : precompileVelocityMsPerItem * 0.7 + sampleMsPerItem * 0.3;
+          }
+          precompileLastTickAt = now;
+        }
+        const activityEl = document.getElementById("mcp-activity");
+        const activityLabel = document.getElementById("mcp-activity-label");
+        const activityPct = document.getElementById("mcp-activity-pct");
+        const activityBar = document.getElementById("mcp-activity-bar");
+        const activityEta = document.getElementById("mcp-activity-eta");
+        const activityQueue = document.getElementById("mcp-activity-queue");
+        if (activityEl) {
+          activityEl.hidden = false;
+          const pct = total > 0 ? Math.round((settled / total) * 100) : 0;
+          activityLabel.textContent = `Precompilazione${current}`;
+          activityPct.textContent = `${pct}%`;
+          activityBar.max = Math.max(1, total);
+          activityBar.value = settled;
+          if (activityQueue) activityQueue.textContent = `${settled}/${total} file`;
+          const remainingItems = Math.max(0, total - settled);
+          if (precompileVelocityMsPerItem && remainingItems > 0) {
+            const remainingMs = remainingItems * precompileVelocityMsPerItem;
+            const s = Math.round(remainingMs / 1000);
+            activityEta.textContent =
+              s < 60 ? `ETA: ~${s}s` : `ETA: ~${Math.floor(s / 60)}m ${s % 60}s`;
+            activityEl.classList.remove("stalled");
+          } else if (remainingItems === 0) {
+            activityEta.textContent = "Completato";
+          } else {
+            activityEta.textContent = "ETA: calcolo in corso…";
+          }
+          if (settled >= total && total > 0) {
+            setTimeout(() => {
+              activityEl.hidden = true;
+              precompileJobStartedAt = null;
+              precompileVelocityMsPerItem = null;
+            }, 1500);
+          }
+        }
+        // --- fine blocco nuovo ---
+
         lastLoggedSettled = Math.max(lastLoggedSettled, settled);
         const counts = message.counts || {};
         setCounter("compiled", counts.compiled);

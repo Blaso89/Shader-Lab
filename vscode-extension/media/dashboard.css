@@ -42,7 +42,7 @@ body {
   min-height: unset;
   border-radius: 0;
 }
-.tab-bar { grid-template-columns: repeat(2, 1fr); }
+.tab-bar { grid-template-columns: repeat(3, 1fr); }
 .tab-btn .tab-tag {
   display: block;
   font-size: .68em;
@@ -250,6 +250,8 @@ footer p { font-size: .8em; }
 .dashboard-subtitle { margin: 2px 0 10px; color: var(--muted); font-size: .88em; line-height: 1.45; }
 .section-label { margin: 0 0 8px; color: var(--muted); font-size: .72em; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; }
 .dashboard-pane .section { margin: 0 0 16px; }
+.section-disclosure > summary { cursor: pointer; }
+.section-disclosure[open] > summary { margin-bottom: 10px; }
 .dashboard-card {
   display: grid;
   grid-template-columns: 22px minmax(0, 1fr);
@@ -272,3 +274,80 @@ footer p { font-size: .8em; }
 .dashboard-pane code { color: var(--vscode-textLink-foreground); font-family: var(--vscode-editor-font-family); }
 .dashboard-panel footer { margin: 0; padding: 10px 12px 14px; }
 .dashboard-panel footer p { color: var(--muted); }
+
+/* ── Barra attività MCP persistente (sempre visibile, fuori dalle tab) ── */
+.mcp-activity {
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--vscode-editor-background);
+}
+.mcp-activity-row { display: flex; align-items: center; gap: 6px; font-size: .82em; }
+.mcp-activity-icon {
+  width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px;
+  background: var(--vscode-progressBar-background);
+  animation: mcp-pulse 1.2s infinite ease-in-out;
+}
+@keyframes mcp-pulse { 0%, 100% { opacity: .4; } 50% { opacity: 1; } }
+.mcp-activity-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mcp-activity-pct { font-weight: 600; min-width: 2.6em; text-align: right; }
+.mcp-activity-bar {
+  display: block; width: 100%; height: 6px; margin: 6px 0 4px;
+  accent-color: var(--vscode-progressBar-background);
+}
+.mcp-activity-meta { display: flex; justify-content: space-between; font-size: .72em; color: var(--muted); }
+.mcp-activity.stalled .mcp-activity-icon { background: var(--warn); }
+.mcp-activity.stalled .mcp-activity-bar { accent-color: var(--warn); }
+
+/* ── Storico esiti attività MCP ──────────────────────── */
+.mcp-history-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.mcp-history-count {
+  display: grid;
+  gap: 2px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--vscode-editor-background);
+}
+.mcp-history-count strong { font-size: 1.15em; }
+.mcp-history-count span { color: var(--muted); font-size: .75em; }
+.mcp-history-count.succeeded strong, .mcp-history-item.succeeded .mcp-history-outcome { color: var(--ok); }
+.mcp-history-count.failed strong, .mcp-history-item.failed .mcp-history-outcome { color: var(--vscode-errorForeground); }
+.mcp-history-count.incomplete strong, .mcp-history-item.incomplete .mcp-history-outcome { color: var(--warn); }
+.mcp-history-list {
+  display: grid;
+  gap: 7px;
+  max-height: 55vh;
+  overflow: auto;
+}
+.mcp-history-item {
+  padding: 8px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--vscode-editor-background);
+}
+.mcp-history-heading, .mcp-history-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.mcp-history-heading { font-size: .84em; }
+.mcp-history-heading strong, .mcp-history-detail { overflow: hidden; text-overflow: ellipsis; }
+.mcp-history-outcome { flex: 0 0 auto; font-size: .85em; font-weight: 600; }
+.mcp-history-detail {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: .76em;
+  white-space: nowrap;
+}
+.mcp-history-progress { display: block; width: 100%; height: 5px; margin: 6px 0 3px; }
+.mcp-history-item.succeeded .mcp-history-progress { accent-color: var(--ok); }
+.mcp-history-item.failed .mcp-history-progress { accent-color: var(--vscode-errorForeground); }
+.mcp-history-item.incomplete .mcp-history-progress { accent-color: var(--warn); }
+.mcp-history-meta { color: var(--muted); font-size: .7em; }

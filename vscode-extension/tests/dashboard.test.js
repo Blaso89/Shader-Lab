@@ -5,6 +5,7 @@ const vm = require("node:vm");
 
 const sourcePath = path.join(__dirname, "..", "media", "dashboard.js");
 const source = fs.readFileSync(sourcePath, "utf8");
+const extensionSource = fs.readFileSync(path.join(__dirname, "..", "extension.js"), "utf8");
 const elements = new Map();
 const postedMessages = [];
 let messageHandler;
@@ -12,9 +13,11 @@ let messageHandler;
 function createElement(id) {
   const listeners = new Map();
   const attributes = new Map();
+  const children = [];
   return {
     id,
     textContent: "",
+    children,
     hidden: id === "precompile-screen" || id === "precompile-reopen",
     disabled: false,
     max: 1,
@@ -25,6 +28,8 @@ function createElement(id) {
     addEventListener(type, listener) { listeners.set(type, listener); },
     setAttribute(name, value) { attributes.set(name, value); },
     removeAttribute(name) { attributes.delete(name); },
+    append(...items) { children.push(...items); },
+    replaceChildren(...items) { children.splice(0, children.length, ...items); },
     click() { listeners.get("click")?.(); },
     getAttribute(name) { return attributes.get(name); },
   };
@@ -36,6 +41,7 @@ const document = {
     return [];
   },
   getElementById(id) { return getElement(id); },
+  createElement(tagName) { return createElement(tagName); },
 };
 
 function getElement(id) {
@@ -53,6 +59,9 @@ vm.runInNewContext(source, {
   acquireVsCodeApi: () => ({ postMessage: (message) => postedMessages.push(message) }),
   document,
   window,
+  performance: { now: () => 1000 },
+  setInterval: () => 1,
+  clearInterval() {},
   Math,
   Number,
 });
@@ -61,6 +70,9 @@ function send(message) {
   messageHandler({ data: message });
 }
 
+assert.equal((extensionSource.match(/<details class="section section-disclosure">/g) || []).length, 2);
+assert.match(extensionSource, /data-tab="history"/);
+assert.match(extensionSource, /id="mcp-history-list"/);
 assert.equal(postedMessages.length, 1);
 assert.equal(postedMessages[0].command, "refresh");
 send({ command: "precompileSelecting" });
@@ -130,4 +142,23 @@ send({ command: "precompileSelecting" });
 send({ command: "precompileSelectionCancelled" });
 assert.equal(getElement("shaderlab-dashboard").hidden, false);
 assert.equal(getElement("precompile-reopen").hidden, true);
-console.log("TUTTI I TEST DASHBOARD PRECOMPILAZIONE OK");
+
+send({
+  command: "mcpActivity",
+  activeTasks: [],
+  completedTasks: [
+    { id: "1", tool: "analyze_directory", detail: "shaders", startedAt: 100, endedAt: 200, durationMs: 1000, percent: 100, outcome: "succeeded" },
+    { id: "2", tool: "convert_directory", detail: "materials", startedAt: 100, endedAt: 300, durationMs: 2000, percent: 40, outcome: "incomplete" },
+    { id: "3", tool: "compile_sm5", detail: "bad shader", startedAt: 100, endedAt: 400, durationMs: 3000, percent: 60, outcome: "failed" },
+  ],
+});
+assert.deepEqual(
+  getElement("mcp-history-summary").children.map((card) => card.children[0].textContent),
+  ["1", "1", "1"],
+);
+assert.equal(getElement("mcp-history-list").children.length, 3);
+assert.match(getElement("mcp-history-list").children[0].className, /failed/);
+assert.equal(getElement("mcp-history-list").children[0].children[2].value, 60);
+send({ command: "mcpActivity", activeTasks: [], completedTasks: [] });
+assert.equal(getElement("mcp-history-list").children[0].textContent, "Nessuna attività MCP completata.");
+console.log("TUTTI I TEST DASHBOARD PRECOMPILAZIONE E ATTIVITÀ OK");

@@ -89,12 +89,16 @@ test("loaded override parser and BMP fraction", () => {
 
 test("builds a staged run evidence bundle", async (t) => {
   const fixture = await makeFixture(t);
+  const progress = [];
   const result = await buildRunEvidence({
     runDir: fixture.runDir,
     packageDir: fixture.packageDir,
     outDir: fixture.outDir,
     targetPresent: 100,
+    onProgress: (update) => progress.push(update),
   });
+  assert.ok(progress.length > 0);
+  assert.equal(progress[progress.length - 1].processed, progress[progress.length - 1].total);
   assert.equal(result.report.ok, true, JSON.stringify(result.report.issues));
   assert.equal(result.bundle.runId, "T1-100");
   assert.equal(result.bundle.verdict.menu, "unverified");

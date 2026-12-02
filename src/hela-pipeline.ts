@@ -27,6 +27,12 @@ import {
   type TargetInputLayoutElement,
 } from "./hela-log-parser.js";
 
+type TaskProgressUpdate = {
+  processed: number;
+  total: number;
+  currentItem?: string;
+};
+
 export interface HelaLaunchProfile {
   name: string;
   sha256: string;
@@ -109,6 +115,7 @@ export interface BuildHelaStageDependencies {
   fxcPath?: () => string;
   dxcPath?: () => string;
   packageGate?: (stagingDir: string, opts?: { mode?: "build" | "check" }) => Promise<HelaPackageGateReport>;
+  onProgress?: (update: TaskProgressUpdate) => void;
 }
 
 export interface BuildHelaStageReport {
@@ -575,7 +582,8 @@ export async function buildHelaOverrideStage(
     return undefined;
   };
 
-  for (const item of ordered) {
+  for (const [index, item] of ordered.entries()) {
+    deps.onProgress?.({ processed: index, total: ordered.length, currentItem: item.filePath });
     const pairedVsHashes = item.stage === "ps" ? (logReport?.psToVsMap[item.hash] ?? []) : [];
     const baseEntry: Omit<StagedShaderEntry, "status" | "includedInManifest" | "message"> = {
       hash: item.hash,
@@ -909,6 +917,7 @@ export async function buildHelaOverrideStage(
       });
     }
   }
+  deps.onProgress?.({ processed: ordered.length, total: ordered.length });
 
   // Genera run-manifest.candidate.json preservando 100% degli hash e requiredOverrides del baseline
   let manifestPath: string | undefined;
@@ -1079,7 +1088,10 @@ export async function buildHelaOverrideStage(
  * `overrides` e `requiredOverrides` del baseline. Rifiuta qualsiasi percorso che possa
  * sovrascrivere il baseline, file esistenti o directory del gioco/staging input.
  */
-export function planHelaManifestPatch(options: PlanManifestPatchOptions): PlanManifestPatchResult {
+export function planHelaManifestPatch(
+  options: PlanManifestPatchOptions,
+  onProgress?: (update: TaskProgressUpdate) => void,
+): PlanManifestPatchResult {
   const baselinePath = path.resolve(options.baselineManifestPath);
   const stagingOverridesDir = path.resolve(options.stagingOverridesDir);
   const outPath = path.resolve(options.outManifestPath);
@@ -1117,7 +1129,8 @@ export function planHelaManifestPatch(options: PlanManifestPatchOptions): PlanMa
     .sort();
 
   const addedOverrides: string[] = [];
-  for (const file of files) {
+  for (const [index, file] of files.entries()) {
+    onProgress?.({ processed: index, total: files.length, currentItem: file });
     if (!CSO_NAME.test(file)) {
       throw new Error(`Nome file .cso non valido in staging: ${file}`);
     }
@@ -1143,6 +1156,7 @@ export function planHelaManifestPatch(options: PlanManifestPatchOptions): PlanMa
       requiredSet.add(file);
     }
   }
+  onProgress?.({ processed: files.length, total: files.length });
 
   const sortedOverrides: Record<string, string> = {};
   for (const key of Object.keys(mergedOverrides).sort()) {
@@ -1227,7 +1241,10 @@ function formatStageMarkdown(report: BuildHelaStageReport): string {
  * 3. Stato BMP readback (`missing` | `invalid` | `black-readback` | `nonzero-pixels-observed`)
  * 4. `menuValidated: false` (pixel non neri osservati NON equivalgono a menu validato).
  */
-export function verifyHelaRun(options: VerifyHelaRunOptions): VerifyHelaRunReport {
+export function verifyHelaRun(
+  options: VerifyHelaRunOptions,
+  onProgress?: (update: TaskProgressUpdate) => void,
+): VerifyHelaRunReport {
   const runDir = path.resolve(options.runDir);
   const logPath = path.resolve(options.logPath ?? path.join(runDir, "d3d12on11.log"));
   const manifestPath = path.resolve(options.manifestPath ?? path.join(runDir, "run-manifest.json"));
@@ -1270,18 +1287,6 @@ export function verifyHelaRun(options: VerifyHelaRunOptions): VerifyHelaRunRepor
     }
   }
 
-  for (const name of manifest.requiredOverrides) {
-    const hash = name.replace(/\.cso$/i, "").toLowerCase();
-    const expectedSha = manifest.overrides[name]?.toLowerCase();
-    const obs = logReport.shaders[hash];
-    if (!obs || obs.status !== "override-ready" || obs.overrideSha256 !== expectedSha) {
-      missingRequiredOverrides.push(name);
-      attestationFailures.push(
-        `Override richiesto '${name}' non attestato in SHADER READY con sha256=${expectedSha ?? "?"}.`,
-      );
-    }
-  }
-
   const maxObservedPresent = logReport.presentProgress.maxObservedPresent;
   const presentReached = maxObservedPresent > 0;
   const targetPresentReached =
@@ -1314,7 +1319,29 @@ export function verifyHelaRun(options: VerifyHelaRunOptions): VerifyHelaRunRepor
     });
   }
 
-  const bmps = bmpPaths.map((p) => analyzeBmpFile(p));
+  const progressTotal = manifest.requiredOverrides.length + bmpPaths.length;
+  let processed = 0;
+  for (const name of manifest.requiredOverrides) {
+    const hash = name.replace(/\.cso$/i, "").toLowerCase();
+    const expectedSha = manifest.overrides[name]?.toLowerCase();
+    const obs = logReport.shaders[hash];
+    if (!obs || obs.status !== "override-ready" || obs.overrideSha256 !== expectedSha) {
+      missingRequiredOverrides.push(name);
+      attestationFailures.push(
+        `Override richiesto '${name}' non attestato in SHADER READY con sha256=${expectedSha ?? "?"}.`,
+      );
+    }
+    processed++;
+    onProgress?.({ processed, total: progressTotal, currentItem: name });
+  }
+
+  const bmps = [];
+  for (const bmpPath of bmpPaths) {
+    bmps.push(analyzeBmpFile(bmpPath));
+    processed++;
+    onProgress?.({ processed, total: progressTotal, currentItem: path.basename(bmpPath) });
+  }
+  onProgress?.({ processed: progressTotal, total: progressTotal });
   const validBmps = bmps.filter((b) => b.valid);
   const anyNonBlackPixel = validBmps.some((b) => b.nonBlackPixels > 0);
 

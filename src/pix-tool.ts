@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { analyzePixCapture, formatPixReport, DEFAULT_LIMITS, HARD_LIMITS } from "./pix-capture.js";
 import { analyzePixDeep } from "./pix-analysis.js";
 import { exportPixDrawResource, listPixEvents } from "./pix-events.js";
+import { withTaskTracking } from "./mcp-status.js";
 
 /**
  * Registra il tool MCP `analyze_pix_capture`.
@@ -38,11 +39,11 @@ export function registerPixTool(server: McpServer): void {
       maxScanBytes: z.number().int().min(1).max(HARD_LIMITS.maxScanBytes).optional()
         .describe(`Byte massimi scansionati dall'inizio (default ${DEFAULT_LIMITS.maxScanBytes}, massimo ${HARD_LIMITS.maxScanBytes})`),
     },
-  }, async ({ pixPath, mode, outputDir, eventListPath, queueName, pixExportDir, pixToolPath, dxcPath, powerShellPath, headerBytes, blockBytes, maxScanBytes }) => {
+  }, async ({ pixPath, mode, outputDir, eventListPath, queueName, pixExportDir, pixToolPath, dxcPath, powerShellPath, headerBytes, blockBytes, maxScanBytes }) => withTaskTracking("analyze_pix_capture", pixPath, async (report) => {
     try {
       if (mode === "full") {
         if (!outputDir?.trim()) return { isError: true, content: [{ type: "text" as const, text: "mode=full richiede outputDir." }] };
-        const report = await analyzePixDeep({
+        const result = await analyzePixDeep({
           pixPath: path.resolve(pixPath),
           outputDir: path.resolve(outputDir),
           eventListPath: eventListPath ? path.resolve(eventListPath) : undefined,
@@ -51,34 +52,35 @@ export function registerPixTool(server: McpServer): void {
           pixToolPath,
           dxcPath,
           powerShellPath,
+          onProgress: report,
         });
-        const findings = Object.entries(report.findings)
+        const findings = Object.entries(result.findings)
           .map(([code, value]) => `${code}: ${value.shaders} shader (${value.severity})`)
           .join(", ") || "nessun finding statico";
         const text =
           `Analisi PIX completa terminata.\n` +
-          `PSO: ${report.psoCount} | payload shader: ${report.shaderPayloadCount} | container unici: ${report.uniqueShaderCount}\n` +
-          `Disassemblati DXC: ${report.disassembledCount}/${report.uniqueShaderCount}\n` +
-          `Eventi: ${report.eventList?.eventRows ?? "non disponibili"} ` +
-          `| PSO citati: ${report.eventList?.psoIds.length ?? "non disponibili"}\n` +
+          `PSO: ${result.psoCount} | payload shader: ${result.shaderPayloadCount} | container unici: ${result.uniqueShaderCount}\n` +
+          `Disassemblati DXC: ${result.disassembledCount}/${result.uniqueShaderCount}\n` +
+          `Eventi: ${result.eventList?.eventRows ?? "non disponibili"} ` +
+          `| PSO citati: ${result.eventList?.psoIds.length ?? "non disponibili"}\n` +
           `Finding: ${findings}\n` +
-          `Report: ${report.artifacts.reportMarkdown}\nManifest: ${report.artifacts.shaderMapCsv}\nShader: ${report.artifacts.shadersDirectory}` +
-          (report.eventExportWarning ? `\nAvviso event list: ${report.eventExportWarning}` : "") +
-          (report.unmatchedEventPsoIds.length ? `\nPSO evento non estratti: ${report.unmatchedEventPsoIds.join(", ")}` : "");
+          `Report: ${result.artifacts.reportMarkdown}\nManifest: ${result.artifacts.shaderMapCsv}\nShader: ${result.artifacts.shadersDirectory}` +
+          (result.eventExportWarning ? `\nAvviso event list: ${result.eventExportWarning}` : "") +
+          (result.unmatchedEventPsoIds.length ? `\nPSO evento non estratti: ${result.unmatchedEventPsoIds.join(", ")}` : "");
         return { content: [{ type: "text" as const, text }] };
       }
 
-      const report = await analyzePixCapture(path.resolve(pixPath), { headerBytes, blockBytes, maxScanBytes });
+      const scanReport = await analyzePixCapture(path.resolve(pixPath), { headerBytes, blockBytes, maxScanBytes });
       return {
         content: [
-          { type: "text" as const, text: formatPixReport(report) },
-          { type: "text" as const, text: "```json\n" + JSON.stringify(report, null, 2) + "\n```" },
+          { type: "text" as const, text: formatPixReport(scanReport) },
+          { type: "text" as const, text: "```json\n" + JSON.stringify(scanReport, null, 2) + "\n```" },
         ],
       };
     } catch (e) {
       return { isError: true, content: [{ type: "text" as const, text: "analyze_pix_capture: " + String(e) }] };
     }
-  });
+  }));
 
   server.registerTool("list_pix_events", {
     title: "Cerca eventi PIX",
@@ -95,7 +97,7 @@ export function registerPixTool(server: McpServer): void {
       limit: z.number().int().min(1).max(200).default(50),
       pixToolPath: z.string().optional().describe("Override locale di pixtool.exe"),
     },
-  }, async ({ pixPath, queueId, queueLabel, eventListPath, contains, offset, limit, pixToolPath }) => {
+  }, async ({ pixPath, queueId, queueLabel, eventListPath, contains, offset, limit, pixToolPath }) => withTaskTracking("list_pix_events", pixPath, async () => {
     try {
       const report = await listPixEvents({
         pixPath: path.resolve(pixPath),
@@ -111,7 +113,7 @@ export function registerPixTool(server: McpServer): void {
     } catch (e) {
       return { isError: true, content: [{ type: "text" as const, text: "list_pix_events: " + String(e) }] };
     }
-  });
+  }));
 
   server.registerTool("export_pix_draw_resource", {
     title: "Esporta render target di un draw PIX",
@@ -128,7 +130,7 @@ export function registerPixTool(server: McpServer): void {
       rtvIndex: z.number().int().min(0).max(7).default(0),
       pixToolPath: z.string().optional().describe("Override locale di pixtool.exe"),
     },
-  }, async ({ pixPath, globalId, queueId, queueLabel, eventListPath, outputDir, rtvIndex, pixToolPath }) => {
+  }, async ({ pixPath, globalId, queueId, queueLabel, eventListPath, outputDir, rtvIndex, pixToolPath }) => withTaskTracking("export_pix_draw_resource", pixPath, async () => {
     try {
       const report = await exportPixDrawResource({
         pixPath: path.resolve(pixPath),
@@ -144,5 +146,5 @@ export function registerPixTool(server: McpServer): void {
     } catch (e) {
       return { isError: true, content: [{ type: "text" as const, text: "export_pix_draw_resource: " + String(e) }] };
     }
-  });
+  }));
 }

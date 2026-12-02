@@ -157,8 +157,13 @@ export async function buildRunEvidence(options) {
   if (!candidatePackage || candidatePackage.packageId !== testVersion) add("TEST_VERSION_MISMATCH", "packageId != testVersion");
 
   const loaded = parseLoadedOverrides(logText);
+  const bmpNames = await findBmpFiles(runDir);
+  const overrideEntries = Object.entries(runManifest.overrides ?? {});
+  const requiredOverrides = runManifest.requiredOverrides ?? [];
+  const progressTotal = overrideEntries.length + bmpNames.length + requiredOverrides.length;
+  let processed = 0;
   const loadedEntries = [];
-  for (const [name, hash] of Object.entries(runManifest.overrides ?? {})) {
+  for (const [name, hash] of overrideEntries) {
     const observed = loaded.get(name);
     const inventory = await readJson(path.join(packageDir, "override-inventory.json"));
     const invEntry = inventory?.overrides?.find((entry) => entry.path === `overrides/${name}`);
@@ -168,14 +173,19 @@ export async function buildRunEvidence(options) {
       sha256: observed ?? hash,
       result: observed ? "loaded" : "failed",
     });
+    processed++;
+    options.onProgress?.({ processed, total: progressTotal, currentItem: name });
   }
 
-  const bmpNames = await findBmpFiles(runDir);
   const readback = [];
   for (const name of bmpNames) {
     const match = name.match(/^HelaReadback_Present(\d+)_(source|backbuffer)\.bmp$/i);
     const present = Number(match[1]);
-    if (targetPresent !== undefined && present !== targetPresent) continue;
+    if (targetPresent !== undefined && present !== targetPresent) {
+      processed++;
+      options.onProgress?.({ processed, total: progressTotal, currentItem: name });
+      continue;
+    }
     const kind = match[2].toLowerCase();
     const buffer = await readFile(path.join(runDir, "readbacks", name));
     readback.push({
@@ -190,11 +200,15 @@ export async function buildRunEvidence(options) {
         limitations: ["Resource identity is not stable; no proven draw-copy-readback UID timeline."],
       },
     });
+    processed++;
+    options.onProgress?.({ processed, total: progressTotal, currentItem: name });
   }
   if (targetPresent !== undefined && readback.length === 0) add("BMP_MISSING_TARGET", `BMP assenti per Present #${targetPresent}`);
 
-  for (const name of runManifest.requiredOverrides ?? []) {
+  for (const name of requiredOverrides) {
     if (!loaded.has(name)) add("REQUIRED_OVERRIDE_NOT_LOADED", `override richiesto non attestato: ${name}`);
+    processed++;
+    options.onProgress?.({ processed, total: progressTotal, currentItem: name });
   }
 
   const bundle = {

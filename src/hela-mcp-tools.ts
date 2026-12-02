@@ -9,6 +9,7 @@ import {
   planHelaManifestPatch,
   verifyHelaRun,
 } from "./hela-pipeline.js";
+import { withTaskTracking } from "./mcp-status.js";
 
 /**
  * Registra i 4 tool MCP di integrazione tra Shader Lab e il proxy D3D12-on-D3D11 di Hela:
@@ -31,7 +32,7 @@ export function registerHelaPipelineTools(server: McpServer): void {
       outDir: z.string().min(1).describe("Nuova cartella output, non deve esistere"),
       targetPresent: z.number().int().min(1).optional().describe("Present target da cui filtrare i BMP"),
     },
-  }, async (args) => {
+  }, async (args) => withTaskTracking("build_hela_run_evidence", args.runDir, async (report) => {
     try {
       const modulePath = path.resolve(process.cwd(), "tools/hela-package/run-evidence.mjs");
       if (!fs.existsSync(modulePath)) {
@@ -43,14 +44,15 @@ export function registerHelaPipelineTools(server: McpServer): void {
           packageDir: string;
           outDir: string;
           targetPresent?: number;
+          onProgress?: (update: { processed: number; total: number; currentItem?: string }) => void;
         }) => Promise<{ bundle: unknown; report: unknown }>;
       };
-      const result = await module.buildRunEvidence(args);
+      const result = await module.buildRunEvidence({ ...args, onProgress: report });
       return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
     } catch (e) {
       return { isError: true, content: [{ type: "text" as const, text: "build_hela_run_evidence: " + String(e) }] };
     }
-  });
+  }));
 
   server.registerTool("inspect_hela_proxy_log", {
     title: "Analizza log proxy Hela (read-only)",
@@ -63,7 +65,7 @@ export function registerHelaPipelineTools(server: McpServer): void {
       logPath: z.string().min(1).describe("Percorso locale di d3d12on11.log (sola lettura)"),
       topPlaceholders: z.number().int().min(1).max(200).default(25).describe("Numero massimo di placeholder mostrati in anteprima"),
     },
-  }, async ({ logPath, topPlaceholders }) => {
+  }, async ({ logPath, topPlaceholders }) => withTaskTracking("inspect_hela_proxy_log", logPath, async () => {
     try {
       const report = parseHelaProxyLogFile(path.resolve(logPath));
       const payload = {
@@ -85,7 +87,7 @@ export function registerHelaPipelineTools(server: McpServer): void {
     } catch (e) {
       return { isError: true, content: [{ type: "text" as const, text: "inspect_hela_proxy_log: " + String(e) }] };
     }
-  });
+  }));
 
   server.registerTool("verify_hela_run", {
     title: "Verifica post-run Hela e readback BMP (read-only)",
@@ -101,14 +103,14 @@ export function registerHelaPipelineTools(server: McpServer): void {
       bmpPaths: z.array(z.string()).optional().describe("Elenco esplicito di BMP readback da verificare"),
       targetPresent: z.number().int().min(1).optional().describe("Target readback Present atteso; la verifica usa il contatore readback e solo BMP con lo stesso Present (es. 1400)"),
     },
-  }, async (args) => {
+  }, async (args) => withTaskTracking("verify_hela_run", args.runDir, async (report) => {
     try {
-      const report = verifyHelaRun(args);
-      return { content: [{ type: "text" as const, text: JSON.stringify(report, null, 2) }] };
+      const result = verifyHelaRun(args, report);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
     } catch (e) {
       return { isError: true, content: [{ type: "text" as const, text: "verify_hela_run: " + String(e) }] };
     }
-  });
+  }));
 
   server.registerTool("build_hela_override_stage", {
     title: "Prepara staging SM5 PSO-aware per proxy Hela",
@@ -132,14 +134,14 @@ export function registerHelaPipelineTools(server: McpServer): void {
       onlyHashes: z.array(z.string()).optional().describe("Subset opzionale di hash FNV-1a64"),
       dxcPath: z.string().optional().describe("Override locale di dxc.exe"),
     },
-  }, async (args) => {
+  }, async (args) => withTaskTracking("build_hela_override_stage", args.dumpDir, async (report) => {
     try {
-      const report = await buildHelaOverrideStage(args);
-      return { content: [{ type: "text" as const, text: JSON.stringify(report, null, 2) }] };
+      const result = await buildHelaOverrideStage(args, { onProgress: report });
+      return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
     } catch (e) {
       return { isError: true, content: [{ type: "text" as const, text: "build_hela_override_stage: " + String(e) }] };
     }
-  });
+  }));
 
   server.registerTool("plan_hela_manifest_patch", {
     title: "Pianifica manifest candidato hela-run-manifest/v1",
@@ -154,12 +156,12 @@ export function registerHelaPipelineTools(server: McpServer): void {
       dumpShaders: z.boolean().optional().describe("Se indicato, imposta D3D12ON11_DUMP_SHADERS=1/0 e aggiorna launchProfile.sha256"),
       addNewCandidatesToRequiredOverrides: z.boolean().default(false).describe("Aggiunge i nuovi candidati a requiredOverrides preservando il baseline"),
     },
-  }, async (args) => {
+  }, async (args) => withTaskTracking("plan_hela_manifest_patch", args.baselineManifestPath, async (report) => {
     try {
-      const res = planHelaManifestPatch(args);
+      const res = planHelaManifestPatch(args, report);
       return { content: [{ type: "text" as const, text: JSON.stringify(res, null, 2) }] };
     } catch (e) {
       return { isError: true, content: [{ type: "text" as const, text: "plan_hela_manifest_patch: " + String(e) }] };
     }
-  });
+  }));
 }

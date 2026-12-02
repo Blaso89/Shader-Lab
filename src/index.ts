@@ -15,6 +15,7 @@ import {
 import { convertDxilToHlsl } from "./dxil-precompile.js";
 import { registerPixTool } from "./pix-tool.js";
 import { registerHelaPipelineTools } from "./hela-mcp-tools.js";
+import { tickTask, withTaskTracking } from "./mcp-status.js";
 
 const server = new McpServer({ name: "sm6-to-sm5", version: "0.1.0" });
 const ok = (t: string) => ({ content: [{ type: "text" as const, text: t }] });
@@ -47,9 +48,9 @@ server.registerTool("analyze_shader", {
   title: "Analizza shader SM6",
   description: "Analizza un file HLSL (o testo) e elenca le feature SM6 incompatibili con SM5/D3D11, distinguendo bloccanti, avvisi e correzioni automatiche.",
   inputSchema: { path: z.string().optional().describe("Percorso del file HLSL"), source: z.string().optional().describe("Codice HLSL inline") },
-}, async ({ path: p, source }) => {
+}, async ({ path: p, source }) => withTaskTracking("analyze_shader", p ?? source, async () => {
   try { return ok(formatFindings(analyze(load(p, source)))); } catch (e) { return fail(String(e)); }
-});
+}));
 
 // ---------------------------------------------------------------- analyze_directory
 server.registerTool("analyze_directory", {
@@ -59,28 +60,29 @@ server.registerTool("analyze_directory", {
     dir: z.string(), recursive: z.boolean().default(true),
     extensions: z.array(z.string()).optional().describe("Default: .hlsl .hlsli .fx"),
   },
-}, async ({ dir, recursive, extensions }) => {
+}, async ({ dir, recursive, extensions }) => withTaskTracking("analyze_directory", dir, async (report) => {
   try {
     const files = walk(dir, extensions ?? DEFAULT_EXT, recursive);
     let clean = 0, fixable = 0, blocked = 0;
     const lines: string[] = [];
-    for (const f of files) {
+    for (const [index, f] of files.entries()) {
       const fs_ = analyze(fs.readFileSync(f, "utf8"));
       const b = fs_.filter((x) => x.severity === "blocker");
       if (b.length) { blocked++; lines.push(`✖ ${path.relative(dir, f)}  bloccanti: ${[...new Set(b.map((x) => x.code))].join(",")}`); }
       else if (fs_.some((x) => x.severity !== "info")) { fixable++; lines.push(`⚠ ${path.relative(dir, f)}  convertibile con avvisi`); }
       else clean++;
+      report({ processed: index + 1, total: files.length, currentItem: path.basename(f) });
     }
     return ok(`File analizzati: ${files.length}\nGià compatibili: ${clean} | Auto-convertibili: ${fixable} | Con bloccanti: ${blocked}\n\n${lines.join("\n")}`);
   } catch (e) { return fail(String(e)); }
-});
+}));
 
 // ---------------------------------------------------------------- convert_shader
 server.registerTool("convert_shader", {
   title: "Converti shader HLSL SM6 -> SM5",
   description: "Riscrive un HLSL SM6 in HLSL compatibile SM5.0 (FXC). Applica solo trasformazioni sicure e segnala ciò che resta incompatibile. Se si passa outPath scrive il file.",
   inputSchema: { path: z.string().optional(), source: z.string().optional(), outPath: z.string().optional() },
-}, async ({ path: p, source, outPath }) => {
+}, async ({ path: p, source, outPath }) => withTaskTracking("convert_shader", p ?? outPath, async () => {
   try {
     const r = convert(load(p, source));
     if (outPath) { fs.mkdirSync(path.dirname(outPath), { recursive: true }); fs.writeFileSync(outPath, r.output, "utf8"); }
@@ -91,20 +93,20 @@ server.registerTool("convert_shader", {
       (outPath ? `\n\nFile scritto: ${outPath}` : `\n\n---- HLSL convertito ----\n${r.output}`);
     return ok(rep);
   } catch (e) { return fail(String(e)); }
-});
+}));
 
 // ---------------------------------------------------------------- convert_directory
 server.registerTool("convert_directory", {
   title: "Converti cartella di shader",
   description: "Converte in batch tutti gli shader di una cartella in outDir, mantenendo la struttura. Genera anche binding_map.json con le rimappature dei register.",
   inputSchema: { dir: z.string(), outDir: z.string(), recursive: z.boolean().default(true), extensions: z.array(z.string()).optional() },
-}, async ({ dir, outDir, recursive, extensions }) => {
+}, async ({ dir, outDir, recursive, extensions }) => withTaskTracking("convert_directory", dir, async (report) => {
   try {
     const files = walk(dir, extensions ?? DEFAULT_EXT, recursive);
     const maps: Record<string, unknown> = {};
     const lines: string[] = [];
     let done = 0, withIssues = 0;
-    for (const f of files) {
+    for (const [index, f] of files.entries()) {
       const rel = path.relative(dir, f);
       const r = convert(fs.readFileSync(f, "utf8"));
       const dest = path.join(outDir, rel);
@@ -114,11 +116,12 @@ server.registerTool("convert_directory", {
       done++;
       const blockers = r.remaining.filter((x) => x.severity === "blocker");
       if (blockers.length) { withIssues++; lines.push(`✖ ${rel}: ${[...new Set(blockers.map((x) => x.code))].join(",")}`); }
+      report({ processed: index + 1, total: files.length, currentItem: path.basename(f) });
     }
     fs.writeFileSync(path.join(outDir, "binding_map.json"), JSON.stringify(maps, null, 2));
     return ok(`Convertiti ${done} file in ${outDir}\nCon bloccanti residui: ${withIssues}\n${lines.join("\n")}\nMappa binding: ${path.join(outDir, "binding_map.json")}`);
   } catch (e) { return fail(String(e)); }
-});
+}));
 
 // ---------------------------------------------------------------- compile_sm5
 server.registerTool("compile_sm5", {
@@ -130,7 +133,7 @@ server.registerTool("compile_sm5", {
     defines: z.array(z.string()).optional().describe("Es. [\"USE_FOO=1\"]"),
     outPath: z.string().optional().describe("Se indicato salva il bytecode DXBC (.cso)"),
   },
-}, async ({ path: p, profile, entry, includeDirs, defines, outPath }) => {
+}, async ({ path: p, profile, entry, includeDirs, defines, outPath }) => withTaskTracking("compile_sm5", p, async () => {
   if (!PROFILE.test(profile)) return fail("Profilo non valido. Per D3D11 usare *_5_0 (o *_5_1 solo se necessario).");
   const args = ["/nologo", "/T", profile, "/E", entry];
   includeDirs?.forEach((d) => args.push("/I", d));
@@ -141,7 +144,7 @@ server.registerTool("compile_sm5", {
   return r.code === 0
     ? ok(`✔ Compilazione riuscita (${profile}).\n${r.stderr || r.stdout}`.trim())
     : fail(`✖ Compilazione fallita:\n${r.stderr || r.stdout}`);
-});
+}));
 
 // ---------------------------------------------------------------- validate_pair
 server.registerTool("validate_pair", {
@@ -151,7 +154,7 @@ server.registerTool("validate_pair", {
     vsCso: z.string().min(1).describe("Percorso del bytecode .cso del vertex shader"),
     psCso: z.string().min(1).describe("Percorso del bytecode .cso del pixel shader"),
   },
-}, async ({ vsCso, psCso }) => {
+}, async ({ vsCso, psCso }) => withTaskTracking("validate_pair", `${vsCso} + ${psCso}`, async () => {
   const [vsDump, psDump] = await Promise.all([
     run(findFxc(), ["/dumpbin", vsCso]),
     run(findFxc(), ["/dumpbin", psCso]),
@@ -178,7 +181,7 @@ server.registerTool("validate_pair", {
     ? comparison.mismatches.map((mismatch) => `  - ${mismatch}`).join("\n")
     : "  Tutte le semantiche PS richieste sono presenti e compatibili negli output VS.";
   return ok(`${verdict} — VS ${path.basename(vsCso)} -> PS ${path.basename(psCso)}\nInterfacce verificate: ${comparison.checked}\n${details}`);
-});
+}));
 
 // ---------------------------------------------------------------- dxil_to_sm5_hlsl
 server.registerTool("dxil_to_sm5_hlsl", {
@@ -194,7 +197,7 @@ server.registerTool("dxil_to_sm5_hlsl", {
     force: z.boolean().default(false),
     validateProfile: z.string().optional(), entry: z.string().optional().describe("Entry point HLSL, se diverso da quello generato automaticamente dal traduttore"),
   },
-}, async ({ inputPath, outPath, disasmPath, vsOutputDisasmPath, bindingMapPath, bufferMode, force, validateProfile, entry }) => {
+}, async ({ inputPath, outPath, disasmPath, vsOutputDisasmPath, bindingMapPath, bufferMode, force, validateProfile, entry }) => withTaskTracking("dxil_to_sm5_hlsl", inputPath, async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dxil2sm5-"));
   try {
     const converted = await convertDxilToHlsl({
@@ -231,7 +234,7 @@ server.registerTool("dxil_to_sm5_hlsl", {
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
-});
+}));
 
 // ---------------------------------------------------------------- analyze_dxil
 server.registerTool("analyze_dxil", {
@@ -242,37 +245,39 @@ server.registerTool("analyze_dxil", {
     disasmPath: z.string().optional().describe("Disassemblato DXC (.txt)"),
     dir: z.string().optional().describe("Cartella: analizza tutte le coppie *.dxil / *_dxil.txt o *.dxil.txt"),
   },
-}, async ({ dxilPath, disasmPath, dir }) => {
+}, async ({ dxilPath, disasmPath, dir }) => withTaskTracking("analyze_dxil", dir ?? dxilPath ?? disasmPath, async (report) => {
   try {
     if (dir) {
       const files = fs.readdirSync(dir).filter((f) => f.endsWith(".dxil")).sort();
       if (!files.length) return fail("Nessun .dxil in " + dir);
       const out: string[] = [];
-      for (const f of files) {
+      for (const [index, f] of files.entries()) {
+        report({ processed: index, total: files.length, currentItem: f });
         const base = f.replace(/\.dxil$/, "");
         const cand = [base + "_dxil.txt", base + ".dxil.txt"].map((c) => path.join(dir, c)).find((c) => fs.existsSync(c));
         out.push(formatReport(analyzeFiles(path.join(dir, f), cand), f));
       }
+      report({ processed: files.length, total: files.length });
       return ok(out.join("\n\n"));
     }
     if (!dxilPath && !disasmPath) return fail("Specificare dxilPath, disasmPath o dir.");
     return ok(formatReport(analyzeFiles(dxilPath, disasmPath), path.basename(dxilPath ?? disasmPath ?? "")));
   } catch (e) { return fail(String(e)); }
-});
+}));
 
 // ---------------------------------------------------------------- check_toolchain
 server.registerTool("check_toolchain", {
   title: "Verifica strumenti esterni",
   description: "Controlla se fxc, dxil-spirv e spirv-cross sono raggiungibili.",
   inputSchema: {},
-}, async () => {
+}, async () => withTaskTracking("check_toolchain", undefined, async () => {
   const checks: [string, string, string[]][] = [
     ["fxc", findFxc(), ["/?"]], ["dxil-spirv", dxilSpirvPath(), ["--help"]], ["spirv-cross", spirvCrossPath(), ["--help"]],
   ];
   const lines: string[] = [];
   for (const [n, cmd, a] of checks) { const r = await run(cmd, a, 15_000); lines.push(`${r.missing ? "✖" : "✔"} ${n}  (${cmd})`); }
   return ok(lines.join("\n"));
-});
+}));
 
 registerPixTool(server);
 registerHelaPipelineTools(server);

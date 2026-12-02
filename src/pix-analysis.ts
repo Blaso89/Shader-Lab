@@ -16,6 +16,7 @@ export interface PixDeepAnalysisOptions {
   pixToolPath?: string;
   dxcPath?: string;
   powerShellPath?: string;
+  onProgress?: (update: { processed: number; total: number; currentItem?: string }) => void;
 }
 interface ShaderStage {
   stage: string;
@@ -433,6 +434,8 @@ export async function analyzePixDeep(options: PixDeepAnalysisOptions): Promise<P
     const uniqueShaders = [...new Map(extracted.map((shader) => [shader.sha256, shader])).values()];
     if (dxc) {
       let next = 0;
+      let processed = 0;
+      options.onProgress?.({ processed, total: uniqueShaders.length });
       const worker = async () => {
         while (next < uniqueShaders.length) {
           const shader = uniqueShaders[next++];
@@ -449,14 +452,20 @@ export async function analyzePixDeep(options: PixDeepAnalysisOptions): Promise<P
           }
           shader.shaderModel = shader.report.shaderModel;
           shader.psoRefs = [...(psoRefsByHash.get(shader.sha256) ?? [])].sort((a, b) => a - b);
+          processed++;
+          options.onProgress?.({ processed, total: uniqueShaders.length, currentItem: shader.fileName });
         }
       };
       await Promise.all(Array.from({ length: Math.min(4, uniqueShaders.length) }, () => worker()));
     } else {
+      let processed = 0;
+      options.onProgress?.({ processed, total: uniqueShaders.length });
       for (const shader of uniqueShaders) {
         shader.report = analyzeFiles(path.join(shadersDirectory, shader.fileName));
         shader.shaderModel = shader.report.shaderModel;
         shader.psoRefs = [...(psoRefsByHash.get(shader.sha256) ?? [])].sort((a, b) => a - b);
+        processed++;
+        options.onProgress?.({ processed, total: uniqueShaders.length, currentItem: shader.fileName });
       }
       disassemblyFailures.push("DXC non trovato; salvati i container, senza disassemblati.");
     }

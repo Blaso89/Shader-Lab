@@ -48,7 +48,52 @@ import { analyzeSource, DEFAULT_LIMITS, findPixTool, resolveLimits, type ByteSou
 import { exportPixDrawResource, listPixEvents, parsePixEventListText } from "./pix-events.js";
 import { runPrecompileTests } from "./precompile-test.js";
 import { runHelaPipelineTests } from "./hela-pipeline-test.js";
+import { createTaskHistoryEntry } from "./mcp-status.js";
 import { createRequire } from "node:module";
+
+const trackedTask = {
+  id: "task-1",
+  tool: "analyze_directory",
+  detail: "shaders",
+  startedAt: 100,
+  processed: 6,
+  total: 10,
+};
+const failedTask = createTaskHistoryEntry(
+  trackedTask,
+  { isError: true },
+  undefined,
+  false,
+  250,
+);
+assert.equal(failedTask.outcome, "failed");
+assert.equal(failedTask.percent, 60);
+const incompleteTask = createTaskHistoryEntry(
+  trackedTask,
+  { content: [{ type: "text", text: "Annullato" }] },
+  undefined,
+  false,
+  300,
+);
+assert.equal(incompleteTask.outcome, "incomplete");
+assert.equal(incompleteTask.percent, 60);
+const succeededTask = createTaskHistoryEntry(
+  { ...trackedTask, processed: 10 },
+  { content: [{ type: "text", text: "OK" }] },
+  undefined,
+  false,
+  350,
+);
+assert.equal(succeededTask.outcome, "succeeded");
+assert.equal(succeededTask.percent, 100);
+const thrownTask = createTaskHistoryEntry(
+  trackedTask,
+  undefined,
+  new Error("failed"),
+  true,
+  400,
+);
+assert.equal(thrownTask.outcome, "failed");
 
 const require = createRequire(import.meta.url);
 const { buildPixPrompt, buildPixEventListPrompt, buildPixResourcePrompt } = require("../vscode-extension/pix.cjs") as {

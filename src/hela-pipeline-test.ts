@@ -337,6 +337,7 @@ export async function runHelaPipelineTests(): Promise<void> {
     const legacyPsIncomplete = makeFakeContainer("legacy", 0, 904);
     const legacyPsConflict = makeFakeContainer("legacy", 0, 906);
     const dumpByFile = new Map<string, string>();
+    const stageProgress: { processed: number; total: number; currentItem?: string }[] = [];
 
     const stageRes = await buildHelaOverrideStage(
       {
@@ -352,6 +353,7 @@ export async function runHelaPipelineTests(): Promise<void> {
       {
         dxcPath: () => "mock-dxc",
         fxcPath: () => "mock-fxc",
+        onProgress: (update) => stageProgress.push(update),
         converter: async () => ({
           hlsl: "void main() {}\n",
           post: { hlsl: "", changes: [], registerMap: [], warnings: [], entryPoint: "main" },
@@ -404,6 +406,8 @@ export async function runHelaPipelineTests(): Promise<void> {
         },
       },
     );
+    assert.ok(stageProgress.length > 0);
+    assert.equal(stageProgress[stageProgress.length - 1].processed, stageProgress[stageProgress.length - 1].total);
 
     const compatEntry = stageRes.entries.find((e) => e.hash === psCompatHash)!;
     assert.equal(compatEntry.sharedByMultipleVs, true);
@@ -545,13 +549,16 @@ export async function runHelaPipelineTests(): Promise<void> {
     );
 
     const plannedPath = path.join(tmp, "planned-candidates", "run-manifest.v1.2.0.json");
+    const planProgress: { processed: number; total: number; currentItem?: string }[] = [];
     const planned = planHelaManifestPatch({
       baselineManifestPath,
       stagingOverridesDir: deltaStagingOverrides,
       outManifestPath: plannedPath,
       testVersion: "1050ti-menu-v1.2.0-planned",
       dumpShaders: true,
-    });
+    }, (update) => planProgress.push(update));
+    assert.ok(planProgress.length > 0);
+    assert.equal(planProgress[planProgress.length - 1].processed, planProgress[planProgress.length - 1].total);
     assert.equal(planned.baselineOverrideCount, 1);
     assert.equal(planned.totalOverrides, 2, "baseline preservato + 1 nuovo candidato aggiunto");
     assert.deepEqual(planned.addedOverrides, [newOnlyName]);
@@ -642,7 +649,13 @@ export async function runHelaPipelineTests(): Promise<void> {
 
     // 7c. Present #1400 raggiunto e pixel non neri osservati -> menuValidated RESTA false!
     fs.writeFileSync(path.join(runBlack, "readbacks", "HelaReadback_Present1400_backbuffer.bmp"), makeBmp24(32, 32, true, true));
-    const nonZeroRes = verifyHelaRun({ runDir: runBlack, targetPresent: 1400 });
+    const verifyProgress: { processed: number; total: number; currentItem?: string }[] = [];
+    const nonZeroRes = verifyHelaRun(
+      { runDir: runBlack, targetPresent: 1400 },
+      (update) => verifyProgress.push(update),
+    );
+    assert.ok(verifyProgress.length > 0);
+    assert.equal(verifyProgress[verifyProgress.length - 1].processed, verifyProgress[verifyProgress.length - 1].total);
     assert.equal(nonZeroRes.bmpReadbackStatus, "nonzero-pixels-observed");
     assert.equal(nonZeroRes.verdict, "present-reached-nonzero-pixels-observed");
     assert.equal(nonZeroRes.menuValidated, false, "pixel non neri osservati NON equivalgono a menu validato");
