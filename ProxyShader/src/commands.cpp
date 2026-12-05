@@ -1390,9 +1390,10 @@ void BindDirectDescriptor(ExecState& state, const RootParam& param, const RootAr
 void BindRootSnapshot(ExecState& state, const std::shared_ptr<const BindSnap>& snapshot, bool compute) {
     static std::atomic<UINT> failedSrvBindingLogCount{0};
     static std::atomic<UINT> targetRootBindingLogCount{0};
-    constexpr uint64_t targetVs = 0x20e0826b236597a1ULL;
-    constexpr uint64_t targetPs0 = 0x44b0a992c2304254ULL;
-    constexpr uint64_t targetPs1 = 0xd77600bde0076c33ULL;
+    // Trio condiviso (core.h): default = valori storici, invarianza preservata.
+    const uint64_t targetVs = Cfg().diagTargetVs;
+    const uint64_t targetPs0 = Cfg().diagTargetPs0;
+    const uint64_t targetPs1 = Cfg().diagTargetPs1;
     const bool targetPipeline = !compute && state.graphicsShaderHash == targetVs &&
         (state.graphicsPixelShaderHash == targetPs0 ||
          state.graphicsPixelShaderHash == targetPs1);
@@ -1550,6 +1551,96 @@ void BindRootSnapshot(ExecState& state, const std::shared_ptr<const BindSnap>& s
     }
 }
 
+// MVP draw-audit: ispeziona SOLO dati già catturati in BindSnap per un draw che
+// sta per essere saltato. Non chiama MAI BindDescriptor/BindCb/BindSampler/
+// BindDirectDescriptor, non tocca state.c. Attiva solo se diagAuditEnabled.
+static void LogSkippedDrawAudit(const ExecState& state,
+                                 const std::shared_ptr<const BindSnap>& snapshot,
+                                 const char* op, const char* reason,
+                                 UINT maxCommandCount = 1) {
+    if (!Cfg().diagAuditEnabled) return;
+    const bool targetMatch = state.graphicsShaderHash == Cfg().diagTargetVs &&
+        (state.graphicsPixelShaderHash == Cfg().diagTargetPs0 ||
+         state.graphicsPixelShaderHash == Cfg().diagTargetPs1);
+    if (!targetMatch) {
+        return;  // coppia non corrispondente al trio condiviso: evento non rilevante, non contato
+    }
+
+    static std::atomic<UINT> auditTracked{0};
+    static std::atomic<UINT> auditOverflow{0};
+    static std::atomic<UINT> auditOmitted{0};
+
+    const UINT cap = Cfg().diagAuditEventCap;
+    const UINT trackedSoFar = auditTracked.load(std::memory_order_relaxed);
+
+    if (!snapshot || !snapshot->rs) {
+        const UINT omitted = auditOmitted.fetch_add(1, std::memory_order_relaxed) + 1;
+        Log("[DIAG_SKIP_DRAW] op=%s reason=%s status=omitted_no_snapshot vs=%s ps=%s "
+            "api_invocations=1 max_command_count=%u tracked=%u overflow=%u omitted=%u",
+            op, reason, Hex64(state.graphicsShaderHash).c_str(),
+            Hex64(state.graphicsPixelShaderHash).c_str(), maxCommandCount,
+            trackedSoFar, auditOverflow.load(std::memory_order_relaxed), omitted);
+        return;
+    }
+
+    if (trackedSoFar >= cap) {
+        const UINT overflow = auditOverflow.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (overflow == 1) {
+            Log("[DIAG_SKIP_DRAW] op=%s reason=%s status=cap_reached cap=%u vs=%s ps=%s "
+                "ulteriori eventi contati ma non dettagliati",
+                op, reason, cap, Hex64(state.graphicsShaderHash).c_str(),
+                Hex64(state.graphicsPixelShaderHash).c_str());
+        }
+        return;
+    }
+
+    const UINT tracked = auditTracked.fetch_add(1, std::memory_order_relaxed) + 1;
+    const auto& root = *snapshot->rs;
+    Log("[DIAG_SKIP_DRAW] op=%s reason=%s status=tracked vs=%s ps=%s "
+        "api_invocations=1 max_command_count=%u params=%zu heaps=%zu "
+        "tracked=%u overflow=%u omitted=%u",
+        op, reason, Hex64(state.graphicsShaderHash).c_str(),
+        Hex64(state.graphicsPixelShaderHash).c_str(), maxCommandCount,
+        root.params.size(), snapshot->descriptorHeaps.size(),
+        tracked, auditOverflow.load(std::memory_order_relaxed),
+        auditOmitted.load(std::memory_order_relaxed));
+
+    for (UINT i = 0; i < root.params.size(); ++i) {
+        const RootParam& param = root.params[i];
+        if (i >= snapshot->args.size()) {
+            Log("[DIAG_SKIP_PARAM] op=%s index=%u type=%u visibility=%u arg_kind=missing ranges=%zu",
+                op, i, static_cast<unsigned int>(param.type),
+                static_cast<unsigned int>(param.vis), param.ranges.size());
+            continue;
+        }
+        const RootArg& arg = snapshot->args[i];
+        if (param.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE && arg.kind == 5) {
+            UINT baseIndex = 0;
+            DescriptorHeap* heap = FindHeapByGpu(arg.value, &baseIndex);
+            const bool isBound = heap && std::any_of(snapshot->descriptorHeaps.begin(),
+                snapshot->descriptorHeaps.end(), [heap](const Ptr<IUnknown>& item) {
+                    return dynamic_cast<ID3D12DescriptorHeap*>(item.Get()) ==
+                        static_cast<ID3D12DescriptorHeap*>(heap);
+                });
+            Log("[DIAG_SKIP_PARAM] op=%s index=%u type=table handle=0x%llx heap=%p "
+                "base=%u bound=%u ranges=%zu",
+                op, i, static_cast<unsigned long long>(arg.value), heap, baseIndex,
+                isBound ? 1u : 0u, param.ranges.size());
+        } else if (param.type == D3D12_ROOT_PARAMETER_TYPE_CBV && arg.kind == 2) {
+            UINT64 offset = 0;
+            Resource* resource = ResolveVA(arg.value, &offset);
+            Log("[DIAG_SKIP_PARAM] op=%s index=%u type=cbv gpu_va=0x%llx resource=%p "
+                "offset=%llu width=%llu",
+                op, i, static_cast<unsigned long long>(arg.value), resource,
+                static_cast<unsigned long long>(offset),
+                static_cast<unsigned long long>(resource ? resource->desc.Width : 0));
+        } else {
+            Log("[DIAG_SKIP_PARAM] op=%s index=%u type=%u arg_kind=%u",
+                op, i, static_cast<unsigned int>(param.type), arg.kind);
+        }
+    }
+}
+
 void FlushStructWrites(ExecState& state) {
     for (const auto& write : state.structWrites) {
         auto* resource = dynamic_cast<Resource*>(write.first.Get());
@@ -1575,8 +1666,16 @@ void ApplyPipeline(ExecState& state, PipelineState* pipeline) {
         state.graphicsHullShaderHash = 0;
         state.graphicsDomainShaderHash = 0;
         state.computeShaderHash = 0;
+        state.activeComputePipeline = nullptr;
+        state.activeComputePipelineKeep.Reset();
+        state.activeGraphicsPipeline = nullptr;
+        state.activeGraphicsPipelineKeep.Reset();
         return;
     }
+    state.activeComputePipeline = pipeline->compute ? pipeline : nullptr;
+    state.activeComputePipelineKeep = pipeline->compute ? Ptr<IUnknown>(pipeline) : Ptr<IUnknown>();
+    state.activeGraphicsPipeline = pipeline->compute ? nullptr : pipeline;
+    state.activeGraphicsPipelineKeep = pipeline->compute ? Ptr<IUnknown>() : Ptr<IUnknown>(pipeline);
     state.skipDraws = !pipeline->compute && pipeline->missingShader;
     state.skipDispatches = pipeline->compute && pipeline->missingShader;
     state.hasGraphicsPipeline = !pipeline->compute;
@@ -1607,6 +1706,12 @@ void ApplyPipeline(ExecState& state, PipelineState* pipeline) {
     state.dss = pipeline->dss;
     state.sampleMask = pipeline->sampleMask;
     state.ApplyOM();
+}
+
+void TryResumeSkippedPipeline(ExecState& state, bool compute) {
+    PipelineState* pipeline = compute ? state.activeComputePipeline : state.activeGraphicsPipeline;
+    if (!pipeline || !(compute ? state.skipDispatches : state.skipDraws)) return;
+    if (TryHotReloadPipeline(pipeline)) ApplyPipeline(state, pipeline);
 }
 
 } // namespace
@@ -1779,6 +1884,10 @@ void STDMETHODCALLTYPE CommandList::ClearState(ID3D12PipelineState* initialState
         state.graphicsHullShaderHash = 0;
         state.graphicsDomainShaderHash = 0;
         state.computeShaderHash = 0;
+        state.activeComputePipeline = nullptr;
+        state.activeComputePipelineKeep.Reset();
+        state.activeGraphicsPipeline = nullptr;
+        state.activeGraphicsPipelineKeep.Reset();
         state.c->ClearState();
         if (keep) {
             auto* pipeline = dynamic_cast<PipelineState*>(keep.Get());
@@ -1792,9 +1901,11 @@ void STDMETHODCALLTYPE CommandList::DrawInstanced(UINT vertexCount, UINT instanc
     TraceApi("CommandList::DrawInstanced");
     auto snapshot = Snap(gfx);
     Add([=](ExecState& state) {
+        TryResumeSkippedPipeline(state, false);
         if (state.skipDraws) {
             LogSkippedDraw(state, "DrawInstanced", vertexCount, instanceCount);
             LogDataflowDraw(state, "DrawInstanced", "skipped");
+            LogSkippedDrawAudit(state, snapshot, "DrawInstanced", "no_override");
             if (Cfg().diagnosticRenderTrace) {
                 auto& stats = TraceStats();
                 if (state.graphicsPlaceholderVs)
@@ -1802,6 +1913,16 @@ void STDMETHODCALLTYPE CommandList::DrawInstanced(UINT vertexCount, UINT instanc
                 else
                     stats.drawSkipPlaceholderOther.fetch_add(1, std::memory_order_relaxed);
             }
+            return;
+        }
+        if (Cfg().skipShaderPairEnabled &&
+            state.graphicsShaderHash == Cfg().skipShaderPairVs &&
+            state.graphicsPixelShaderHash == Cfg().skipShaderPairPs) {
+            Log("DRAW_SKIPPED_FORCED_PAIR op=DrawInstanced vs=%s ps=%s",
+                Hex64(state.graphicsShaderHash).c_str(),
+                Hex64(state.graphicsPixelShaderHash).c_str());
+            LogDataflowDraw(state, "DrawInstanced", "skipped_forced_pair");
+            LogSkippedDrawAudit(state, snapshot, "DrawInstanced", "forced_pair");
             return;
         }
         BindRootSnapshot(state, snapshot, false);
@@ -1817,9 +1938,11 @@ void STDMETHODCALLTYPE CommandList::DrawIndexedInstanced(UINT indexCount, UINT i
     TraceApi("CommandList::DrawIndexedInstanced");
     auto snapshot = Snap(gfx);
     Add([=](ExecState& state) {
+        TryResumeSkippedPipeline(state, false);
         if (state.skipDraws) {
             LogSkippedDraw(state, "DrawIndexedInstanced", indexCount, instanceCount);
             LogDataflowDraw(state, "DrawIndexedInstanced", "skipped");
+            LogSkippedDrawAudit(state, snapshot, "DrawIndexedInstanced", "no_override");
             if (Cfg().diagnosticRenderTrace) {
                 auto& stats = TraceStats();
                 if (state.graphicsPlaceholderVs)
@@ -1827,6 +1950,16 @@ void STDMETHODCALLTYPE CommandList::DrawIndexedInstanced(UINT indexCount, UINT i
                 else
                     stats.drawSkipPlaceholderOther.fetch_add(1, std::memory_order_relaxed);
             }
+            return;
+        }
+        if (Cfg().skipShaderPairEnabled &&
+            state.graphicsShaderHash == Cfg().skipShaderPairVs &&
+            state.graphicsPixelShaderHash == Cfg().skipShaderPairPs) {
+            Log("DRAW_SKIPPED_FORCED_PAIR op=DrawIndexedInstanced vs=%s ps=%s",
+                Hex64(state.graphicsShaderHash).c_str(),
+                Hex64(state.graphicsPixelShaderHash).c_str());
+            LogDataflowDraw(state, "DrawIndexedInstanced", "skipped_forced_pair");
+            LogSkippedDrawAudit(state, snapshot, "DrawIndexedInstanced", "forced_pair");
             return;
         }
         BindRootSnapshot(state, snapshot, false);
@@ -1845,6 +1978,7 @@ void STDMETHODCALLTYPE CommandList::Dispatch(UINT x, UINT y, UINT z) {
     TraceApi("CommandList::Dispatch");
     auto snapshot = Snap(comp);
     Add([=](ExecState& state) {
+        TryResumeSkippedPipeline(state, true);
         if (state.skipDispatches) {
             if (Cfg().diagnosticRenderTrace) {
                 auto& stats = TraceStats();
@@ -1904,11 +2038,14 @@ void STDMETHODCALLTYPE CommandList::ExecuteIndirect(ID3D12CommandSignature* sour
     const D3D12_INDIRECT_ARGUMENT_TYPE argumentType = signature->argumentType;
     const UINT byteStride = signature->byteStride;
     Add([=](ExecState& state) {
+        TryResumeSkippedPipeline(state, compute);
         if (compute ? state.skipDispatches : state.skipDraws) {
             if (!compute) {
                 LogSkippedDraw(state, "ExecuteIndirect", maxCommandCount, byteStride,
                     maxCommandCount);
                 LogDataflowDraw(state, "ExecuteIndirect", "skipped");
+                LogSkippedDrawAudit(state, snapshot, "ExecuteIndirect", "no_override",
+                    maxCommandCount);
             }
             if (Cfg().diagnosticRenderTrace) {
                 auto& stats = TraceStats();
@@ -1922,6 +2059,17 @@ void STDMETHODCALLTYPE CommandList::ExecuteIndirect(ID3D12CommandSignature* sour
                     stats.drawSkipPlaceholderOther.fetch_add(1, std::memory_order_relaxed);
             }
             if (compute) RecordDispatchExecution(state, true, maxCommandCount);
+            return;
+        }
+        if (!compute && Cfg().skipShaderPairEnabled &&
+            state.graphicsShaderHash == Cfg().skipShaderPairVs &&
+            state.graphicsPixelShaderHash == Cfg().skipShaderPairPs) {
+            Log("DRAW_SKIPPED_FORCED_PAIR op=ExecuteIndirect vs=%s ps=%s",
+                Hex64(state.graphicsShaderHash).c_str(),
+                Hex64(state.graphicsPixelShaderHash).c_str());
+            LogDataflowDraw(state, "ExecuteIndirect", "skipped_forced_pair");
+            LogSkippedDrawAudit(state, snapshot, "ExecuteIndirect", "forced_pair",
+                maxCommandCount);
             return;
         }
         auto* commandSignature = dynamic_cast<CommandSignature*>(signatureKeep.Get());

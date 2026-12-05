@@ -152,6 +152,7 @@ HRESULT Device::Init(D3D_FEATURE_LEVEL minFeatureLevel) {
         Ptr<IDXGIAdapter> actualAdapter;
         adapterResult = dxgiDevice->GetAdapter(actualAdapter.Put());
         if (SUCCEEDED(adapterResult)) {
+            adapter = actualAdapter;
             DXGI_ADAPTER_DESC desc{};
             adapterResult = actualAdapter->GetDesc(&desc);
             if (SUCCEEDED(adapterResult)) {
@@ -419,6 +420,13 @@ HRESULT STDMETHODCALLTYPE Device::CreateDescriptorHeap(const D3D12_DESCRIPTOR_HE
     auto* heap = new (std::nothrow) DescriptorHeap(this, *desc);
     if (!heap) return E_OUTOFMEMORY;
     const HRESULT result = heap->QueryInterface(riid, out);
+    if (SUCCEEDED(result) && Cfg().diagnosticRenderTrace) {
+        Log("[RENDER_TRACE] [tid=%lu] CreateDescriptorHeap OK heap=%p type=%u "
+            "num_descriptors=%u flags=0x%x node_mask=0x%x gpu_base=0x%llx hr=0x%08lx",
+            GetCurrentThreadId(), heap, static_cast<unsigned int>(desc->Type),
+            desc->NumDescriptors, static_cast<unsigned int>(desc->Flags), desc->NodeMask,
+            static_cast<unsigned long long>(heap->gpuBase), result);
+    }
     heap->Release();
     return result;
 }

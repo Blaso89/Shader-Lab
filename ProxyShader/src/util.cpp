@@ -1,6 +1,10 @@
 #include "types.h"
+#include "diag_shader_pair_config.h"
 #include "shader_use_ledger.h"
 #include <bcrypt.h>
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
 #include <sys/stat.h>
 #include <direct.h>
 #include <limits>
@@ -16,6 +20,7 @@ static FILE* g_logFile = nullptr;
 static std::string g_logPath;
 static bool g_logOpenFailureReported = false;
 static d3d12on11::ShaderUseLedger g_shaderUseLedger;
+static std::atomic<int> g_liveDescriptorHeaps{0};
 
 static std::string EnvOr(const char* name, const std::string& def) {
     char buf[1024];
@@ -27,6 +32,23 @@ static std::string IniStr(const std::string& ini, const char* key, const char* d
     char buf[1024];
     GetPrivateProfileStringA("d3d12on11", key, def, buf, sizeof(buf), ini.c_str());
     return buf;
+}
+
+static DWORD ParseHotReloadInterval(const std::string& value, bool& valid) {
+    valid = false;
+    if (value.empty()) return 750;
+    for (unsigned char ch : value) {
+        if (ch < '0' || ch > '9') return 750;
+    }
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(value.c_str(), &end, 10);
+    if (!end || *end || parsed < 50 || parsed > 60000) return 750;
+    valid = true;
+    return static_cast<DWORD>(parsed);
+}
+
+static bool ParseHex64(const std::string& text, uint64_t& out) {
+    return d3d12on11::diag_config::ParseHex64(text, out);
 }
 
 void LoadConfig(HMODULE self) {
@@ -54,6 +76,71 @@ void LoadConfig(HMODULE self) {
         IniStr(ini, "diagnostic_render_trace", "0")) == "1";
     g_cfg.crashDiagnostics = EnvOr("D3D12ON11_CRASH_DIAGNOSTICS",
         IniStr(ini, "crash_diagnostics", "0")) == "1";
+    g_cfg.experimentFailOnMissingShader = EnvOr("D3D12ON11_EXPERIMENT_FAIL_ON_MISSING_SHADER",
+        IniStr(ini, "experiment_fail_on_missing_shader", "0")) == "1";
+    g_cfg.hotReloadEnabled = EnvOr("D3D12ON11_HOTRELOAD_ENABLED",
+        IniStr(ini, "hot_reload_enabled", "0")) == "1";
+    const std::string hotReloadInterval = EnvOr(
+        "D3D12ON11_HOTRELOAD_INTERVAL_MS", IniStr(ini, "hot_reload_interval_ms", "750"));
+    bool hotReloadIntervalValid = false;
+    g_cfg.hotReloadIntervalMs = ParseHotReloadInterval(hotReloadInterval, hotReloadIntervalValid);
+    if (!hotReloadIntervalValid)
+        Log("Config hot-reload interval invalid; using default 750ms");
+    g_cfg.skipShaderPairEnabled = false;
+    g_cfg.skipShaderPairVs = 0;
+    g_cfg.skipShaderPairPs = 0;
+    const std::string skipPair = EnvOr("D3D12ON11_SKIP_SHADER_PAIR",
+        IniStr(ini, "skip_shader_pair", ""));
+    if (!skipPair.empty()) {
+        const auto sep = skipPair.find(':');
+        uint64_t vsHash = 0, psHash = 0;
+        if (sep != std::string::npos &&
+            ParseHex64(skipPair.substr(0, sep), vsHash) &&
+            ParseHex64(skipPair.substr(sep + 1), psHash)) {
+            g_cfg.skipShaderPairVs = vsHash;
+            g_cfg.skipShaderPairPs = psHash;
+            g_cfg.skipShaderPairEnabled = true;
+            Log("Forced shader-pair skip enabled vs=%s ps=%s",
+                Hex64(vsHash).c_str(), Hex64(psHash).c_str());
+        } else {
+            Log("D3D12ON11_SKIP_SHADER_PAIR malformed, ignoring: %s", skipPair.c_str());
+        }
+    }
+    // --- MVP draw-audit + trio condiviso: configurazione indipendente, letta una sola volta qui ---
+    const std::string targetTrio = EnvOr("D3D12ON11_DIAG_TARGET_PAIR",
+        IniStr(ini, "diag_target_pair", ""));
+    if (!targetTrio.empty()) {
+        uint64_t vs = 0, ps0 = 0, ps1 = 0;
+        if (d3d12on11::diag_config::ParseDiagTargetTrio(targetTrio, vs, ps0, ps1)) {
+            g_cfg.diagTargetVs = vs;
+            g_cfg.diagTargetPs0 = ps0;
+            g_cfg.diagTargetPs1 = ps1;
+            Log("Diag target trio overridden vs=%s ps0=%s ps1=%s",
+                Hex64(vs).c_str(), Hex64(ps0).c_str(), Hex64(ps1).c_str());
+        } else {
+            Log("D3D12ON11_DIAG_TARGET_PAIR malformed, keeping default trio: %s",
+                targetTrio.c_str());
+        }
+    }
+    g_cfg.diagAuditEnabled = EnvOr("D3D12ON11_DIAG_AUDIT_ENABLED",
+        IniStr(ini, "diag_audit_enabled", "0")) == "1";
+    g_cfg.diagAuditEventCap = 64;
+    const std::string auditCap = EnvOr("D3D12ON11_DIAG_AUDIT_CAP",
+        IniStr(ini, "diag_audit_cap", ""));
+    if (!auditCap.empty()) {
+        UINT cap = 64;
+        if (d3d12on11::diag_config::ParseDiagAuditCap(auditCap, cap)) {
+            g_cfg.diagAuditEventCap = cap;
+        } else {
+            Log("D3D12ON11_DIAG_AUDIT_CAP malformed, using default cap=64: %s",
+                auditCap.c_str());
+        }
+    }
+    if (g_cfg.diagAuditEnabled)
+        Log("Diag shader-pair audit enabled vs=%s ps0=%s ps1=%s cap=%u",
+            Hex64(g_cfg.diagTargetVs).c_str(), Hex64(g_cfg.diagTargetPs0).c_str(),
+            Hex64(g_cfg.diagTargetPs1).c_str(), g_cfg.diagAuditEventCap);
+    // --- fine MVP draw-audit + trio condiviso ---
     g_cfg.dumpShaders = EnvOr("D3D12ON11_DUMP_SHADERS", IniStr(ini, "dump_shaders", "1")) != "0";
     g_cfg.overridesDir = rel(EnvOr("D3D12ON11_OVERRIDES", IniStr(ini, "overrides", "d3d12on11\\overrides")));
     g_cfg.dumpDir = rel(EnvOr("D3D12ON11_DUMP", IniStr(ini, "dump", "d3d12on11\\dump")));
@@ -86,6 +173,9 @@ void LoadConfig(HMODULE self) {
     Log("Config caller-trace=%u", g_cfg.traceCallers);
     Log("Config diagnostic-render-trace=%u", g_cfg.diagnosticRenderTrace);
     Log("Config crash-diagnostics=%u", g_cfg.crashDiagnostics);
+    Log("Config experiment-fail-on-missing-shader=%u", g_cfg.experimentFailOnMissingShader);
+    Log("Config shader-hot-reload=%u interval-ms=%lu",
+        g_cfg.hotReloadEnabled, static_cast<unsigned long>(g_cfg.hotReloadIntervalMs));
     Log("Config shader-dump=%u dump-dir=%s overrides-dir=%s binding-map=%s entries=%zu",
         g_cfg.dumpShaders, g_cfg.dumpDir.c_str(), g_cfg.overridesDir.c_str(),
         g_cfg.bindingMapPath.empty() ? "(none)" : g_cfg.bindingMapPath.c_str(), g_cfg.bindingMap.size());
@@ -110,7 +200,7 @@ void LoadConfig(HMODULE self) {
                         "swap=%llu present=%llu pso(G=%llu,C=%llu,last=%016llx) "
                         "draw(ok=%llu,rtv=%llu,bb=%llu,nullrtv=%llu,skip-pso=%llu,skip-vs=%llu,"
                         "skip-other=%llu,skip-vb=%llu,skip-ib=%llu,skip-map=%llu,missing-vb=%llu,missing-ib=%llu) "
-                        "disp(ok=%llu,skip-pso=%llu,skip-cs=%llu) placed(ok=%llu,ovl=%llu,rel=%llu,live=%lld)",
+                        "disp(ok=%llu,skip-pso=%llu,skip-cs=%llu) placed(ok=%llu,ovl=%llu,rel=%llu,live=%lld) heap_live=%d",
                         GetCurrentThreadId(),
                         static_cast<unsigned long long>(tick - start),
                         lastApi ? lastApi : "none",
@@ -145,7 +235,8 @@ void LoadConfig(HMODULE self) {
                         static_cast<unsigned long long>(s.placedOk.load(std::memory_order_relaxed)),
                         static_cast<unsigned long long>(s.placedOverlap.load(std::memory_order_relaxed)),
                         static_cast<unsigned long long>(s.placedReleased.load(std::memory_order_relaxed)),
-                        static_cast<long long>(s.placedLive.load(std::memory_order_relaxed)));
+                        static_cast<long long>(s.placedLive.load(std::memory_order_relaxed)),
+                        g_liveDescriptorHeaps.load(std::memory_order_relaxed));
                     DumpShaderUseSummary();
                 }
             }).detach();
@@ -587,11 +678,13 @@ DescriptorHeap::DescriptorHeap(Device* d, const D3D12_DESCRIPTOR_HEAP_DESC& x)
         g_nextGpu += AlignUp((UINT64)(x.NumDescriptors + 1) * kDescStride, 0x1000);
         g_heaps[gpuBase] = this;
     }
+    g_liveDescriptorHeaps.fetch_add(1, std::memory_order_relaxed);
 }
 DescriptorHeap::~DescriptorHeap() {
     std::lock_guard<std::mutex> l(g_hpMu);
     if (gpuBase) g_heaps.erase(gpuBase);
     g_cpuHeaps.erase((SIZE_T)items.data());
+    g_liveDescriptorHeaps.fetch_sub(1, std::memory_order_relaxed);
 }
 DescriptorHeap* FindHeapByGpu(UINT64 p, UINT* index) {
     if (!p) return nullptr;

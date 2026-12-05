@@ -1,4 +1,5 @@
 #include "types.h"
+#include "hot_reload_budget.h"
 
 namespace {
 
@@ -6,6 +7,7 @@ std::mutex g_shaderCacheMutex;
 std::set<uint64_t> g_loggedShaders;
 std::atomic<uint32_t> g_graphicsPsoCount{0};
 std::atomic<uint32_t> g_computePsoCount{0};
+HotReloadFrameBudget g_hotReloadBudgetThisFrame{4};
 
 bool HasBytecode(const D3D12_SHADER_BYTECODE& bytecode) {
     return bytecode.pShaderBytecode && bytecode.BytecodeLength;
@@ -24,6 +26,13 @@ bool ShouldLogShaderHash(uint64_t hash) {
 
 bool ShouldLogPsoMilestone(uint32_t index) {
     return index <= 64 || (index % 100 == 0);
+}
+
+bool FailMissingShaderExperiment(const char* pipelineType, const char* stage, uint64_t hash) {
+    if (!Cfg().experimentFailOnMissingShader) return false;
+    Log("PSO %s EXPERIMENT_FORCED_FAIL stage=%s hash=%016llx (would have been placeholder)",
+        pipelineType, stage, static_cast<unsigned long long>(hash));
+    return true;
 }
 
 HRESULT LoadShader(Device* device, const char* stage, const D3D12_SHADER_BYTECODE& bytecode,
@@ -330,6 +339,127 @@ struct CompatDepthStencilDesc2 {
 
 } // namespace
 
+void ResetHotReloadBudgetForFrame() {
+    g_hotReloadBudgetThisFrame.Reset();
+}
+
+bool TryHotReloadPipeline(PipelineState* pipeline) {
+    if (!Cfg().hotReloadEnabled || !pipeline || !pipeline->missingShader) return false;
+    const ULONGLONG now = GetTickCount64();
+    if (now < pipeline->nextReloadCheckTick) return false;
+    if (!g_hotReloadBudgetThisFrame.TryReserve()) return false;
+    pipeline->nextReloadCheckTick = now + Cfg().hotReloadIntervalMs;
+
+    Device* device = pipeline->dev;
+    if (!device || !device->d11) {
+        Log("SHADER HOT_RELOAD_FAILED reason=device-unavailable pso=%p", pipeline);
+        return false;
+    }
+
+    const UINT mask = pipeline->missingShaderStages;
+    if (!mask) {
+        Log("SHADER HOT_RELOAD_FAILED reason=missing-stage-mask-empty pso=%p", pipeline);
+        return false;
+    }
+    UINT stillMissing = 0;
+    auto overridePathFor = [](uint64_t hash) {
+        return Cfg().overridesDir + "\\" + Hex64(hash) + ".cso";
+    };
+    auto loadStage = [&](UINT bit, uint64_t hash, const char* stage, auto&& createShader) {
+        if (!(mask & bit)) return;
+        if (!hash) {
+            stillMissing |= bit;
+            Log("SHADER HOT_RELOAD_FAILED stage=%s reason=empty-hash", stage);
+            return;
+        }
+        const std::string path = overridePathFor(hash);
+        if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            stillMissing |= bit;
+            return;
+        }
+        std::vector<uint8_t> bytes;
+        if (!ReadFileBytes(path, bytes)) {
+            stillMissing |= bit;
+            Log("SHADER HOT_RELOAD_FAILED stage=%s hash=%s reason=read-failed",
+                stage, Hex64(hash).c_str());
+            return;
+        }
+        D3D12_SHADER_BYTECODE bytecode{bytes.data(), bytes.size()};
+        const HRESULT result = createShader(bytecode);
+        if (result != S_OK) {
+            stillMissing |= bit;
+            Log("SHADER HOT_RELOAD_FAILED stage=%s hash=%s hr=0x%08lx",
+                stage, Hex64(hash).c_str(), static_cast<unsigned long>(result));
+            return;
+        }
+        Log("SHADER HOT_RELOAD_OK stage=%s hash=%s bytes=%zu",
+            stage, Hex64(hash).c_str(), bytes.size());
+    };
+
+    if (pipeline->compute) {
+        loadStage(1u << 5, pipeline->shaderHash, "CS",
+            [&](const D3D12_SHADER_BYTECODE& bytecode) {
+                return CreateComputeShader(device, bytecode, pipeline->cs);
+            });
+        pipeline->missingCs = (stillMissing & (1u << 5)) != 0;
+    } else {
+        if (mask & (1u << 0)) {
+            const uint64_t hash = pipeline->shaderHash;
+            const std::string path = overridePathFor(hash);
+            if (!hash || GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                stillMissing |= 1u << 0;
+            } else {
+                std::vector<uint8_t> bytes;
+                std::vector<uint8_t> vertexShaderCode;
+                if (!ReadFileBytes(path, bytes)) {
+                    stillMissing |= 1u << 0;
+                    Log("SHADER HOT_RELOAD_FAILED stage=VS hash=%s reason=read-failed",
+                        Hex64(hash).c_str());
+                } else {
+                    D3D12_SHADER_BYTECODE bytecode{bytes.data(), bytes.size()};
+                    HRESULT result = CreateVertexShader(device, bytecode, pipeline->vs, vertexShaderCode);
+                    if (result == S_OK) {
+                        D3D12_INPUT_LAYOUT_DESC inputLayout{
+                            pipeline->cachedInputElements.data(),
+                            static_cast<UINT>(pipeline->cachedInputElements.size())
+                        };
+                        result = CreateInputLayout(device, inputLayout, vertexShaderCode, pipeline->il);
+                    }
+                    if (result != S_OK) {
+                        stillMissing |= 1u << 0;
+                        Log("SHADER HOT_RELOAD_FAILED stage=VS hash=%s hr=0x%08lx",
+                            Hex64(hash).c_str(), static_cast<unsigned long>(result));
+                    } else {
+                        Log("SHADER HOT_RELOAD_OK stage=VS hash=%s bytes=%zu",
+                            Hex64(hash).c_str(), bytes.size());
+                    }
+                }
+            }
+        }
+        loadStage(1u << 1, pipeline->pixelShaderHash, "PS",
+            [&](const D3D12_SHADER_BYTECODE& bytecode) {
+                return CreatePixelShader(device, bytecode, pipeline->ps);
+            });
+        loadStage(1u << 2, pipeline->geometryShaderHash, "GS",
+            [&](const D3D12_SHADER_BYTECODE& bytecode) {
+                return CreateGeometryShader(device, bytecode, pipeline->gs);
+            });
+        loadStage(1u << 3, pipeline->hullShaderHash, "HS",
+            [&](const D3D12_SHADER_BYTECODE& bytecode) {
+                return CreateHullShader(device, bytecode, pipeline->hs);
+            });
+        loadStage(1u << 4, pipeline->domainShaderHash, "DS",
+            [&](const D3D12_SHADER_BYTECODE& bytecode) {
+                return CreateDomainShader(device, bytecode, pipeline->ds);
+            });
+        pipeline->missingVs = (stillMissing & (1u << 0)) != 0;
+    }
+
+    pipeline->missingShaderStages = stillMissing;
+    pipeline->missingShader = stillMissing != 0;
+    return !pipeline->missingShader;
+}
+
 HRESULT PipelineState::CreateGraphics(Device* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
                                       PipelineState** out) {
     if (!out) return E_POINTER;
@@ -364,6 +494,8 @@ HRESULT PipelineState::CreateGraphics(Device* device, const D3D12_GRAPHICS_PIPEL
     if (FAILED(result = CreateVertexShader(device, desc->VS, pipeline->vs, vsCode))) return result;
     pipeline->missingVs = result == S_FALSE;
     pipeline->shaderHash = Fnv1a64(desc->VS.pShaderBytecode, desc->VS.BytecodeLength);
+    if (result == S_FALSE &&
+        FailMissingShaderExperiment("GRAPHICS", "VS", pipeline->shaderHash)) return E_FAIL;
     if (pipeline->shaderHash == 0x20e0826b236597a1ULL && desc->InputLayout.NumElements) {
         if (!desc->InputLayout.pInputElementDescs) {
             Log("[TARGET_INPUT_LAYOUT] status=missing-elements count=%u",
@@ -389,6 +521,8 @@ HRESULT PipelineState::CreateGraphics(Device* device, const D3D12_GRAPHICS_PIPEL
     if (HasBytecode(desc->PS)) {
         if (FAILED(result = CreatePixelShader(device, desc->PS, pipeline->ps))) return result;
         pipeline->pixelShaderHash = Fnv1a64(desc->PS.pShaderBytecode, desc->PS.BytecodeLength);
+        if (result == S_FALSE &&
+            FailMissingShaderExperiment("GRAPHICS", "PS", pipeline->pixelShaderHash)) return E_FAIL;
         if (result == S_FALSE) {
             anyMissingOverride = true;
             missingShaderStages |= 1u << 1;
@@ -396,6 +530,8 @@ HRESULT PipelineState::CreateGraphics(Device* device, const D3D12_GRAPHICS_PIPEL
     }
     if (HasBytecode(desc->GS)) {
         if (FAILED(result = CreateGeometryShader(device, desc->GS, pipeline->gs))) return result;
+        if (result == S_FALSE &&
+            FailMissingShaderExperiment("GRAPHICS", "GS", ShaderHash(desc->GS))) return E_FAIL;
         if (result == S_FALSE) {
             anyMissingOverride = true;
             missingShaderStages |= 1u << 2;
@@ -403,6 +539,8 @@ HRESULT PipelineState::CreateGraphics(Device* device, const D3D12_GRAPHICS_PIPEL
     }
     if (HasBytecode(desc->HS)) {
         if (FAILED(result = CreateHullShader(device, desc->HS, pipeline->hs))) return result;
+        if (result == S_FALSE &&
+            FailMissingShaderExperiment("GRAPHICS", "HS", ShaderHash(desc->HS))) return E_FAIL;
         if (result == S_FALSE) {
             anyMissingOverride = true;
             missingShaderStages |= 1u << 3;
@@ -410,12 +548,24 @@ HRESULT PipelineState::CreateGraphics(Device* device, const D3D12_GRAPHICS_PIPEL
     }
     if (HasBytecode(desc->DS)) {
         if (FAILED(result = CreateDomainShader(device, desc->DS, pipeline->ds))) return result;
+        if (result == S_FALSE &&
+            FailMissingShaderExperiment("GRAPHICS", "DS", ShaderHash(desc->DS))) return E_FAIL;
         if (result == S_FALSE) {
             anyMissingOverride = true;
             missingShaderStages |= 1u << 4;
         }
     }
     if (FAILED(result = CreateInputLayout(device, desc->InputLayout, vsCode, pipeline->il))) return result;
+    if (desc->InputLayout.NumElements && desc->InputLayout.pInputElementDescs) {
+        pipeline->cachedSemanticNames.reserve(desc->InputLayout.NumElements);
+        pipeline->cachedInputElements.reserve(desc->InputLayout.NumElements);
+        for (UINT i = 0; i < desc->InputLayout.NumElements; ++i) {
+            auto element = desc->InputLayout.pInputElementDescs[i];
+            pipeline->cachedSemanticNames.emplace_back(element.SemanticName ? element.SemanticName : "");
+            element.SemanticName = pipeline->cachedSemanticNames.back().c_str();
+            pipeline->cachedInputElements.push_back(element);
+        }
+    }
     if (FAILED(result = CreateRasterizer(device, desc->RasterizerState, pipeline->rs))) return result;
     if (FAILED(result = CreateBlend(device, desc->BlendState, pipeline->bs))) return result;
     if (FAILED(result = CreateDepthStencil(device, desc->DepthStencilState, pipeline->dss))) return result;
@@ -438,8 +588,10 @@ HRESULT PipelineState::CreateGraphics(Device* device, const D3D12_GRAPHICS_PIPEL
     const uint64_t gsHash = ShaderHash(desc->GS);
     const uint64_t hsHash = ShaderHash(desc->HS);
     const uint64_t dsHash = ShaderHash(desc->DS);
-    const bool targetPso = vsHash == 0x20e0826b236597a1ULL &&
-        (psHash == 0x44b0a992c2304254ULL || psHash == 0xd77600bde0076c33ULL);
+    // Trio condiviso (core.h): stessa fonte di verità di BindRootSnapshot
+    // (commands.cpp) e dell'audit opt-in sui draw saltati.
+    const bool targetPso = vsHash == Cfg().diagTargetVs &&
+        (psHash == Cfg().diagTargetPs0 || psHash == Cfg().diagTargetPs1);
     const bool logMissingPso = (*out)->missingShader &&
         (missingGraphicsPsoLogCount.fetch_add(1, std::memory_order_relaxed) < 128 || targetPso);
     if (logMilestone || logMissingPso) {
@@ -476,6 +628,8 @@ HRESULT PipelineState::CreateCompute(Device* device, const D3D12_COMPUTE_PIPELIN
     pipeline->shaderHash = Fnv1a64(desc->CS.pShaderBytecode, desc->CS.BytecodeLength);
     pipeline->missingShader = result == S_FALSE;
     pipeline->missingShaderStages = result == S_FALSE ? (1u << 5) : 0;
+    if (result == S_FALSE &&
+        FailMissingShaderExperiment("COMPUTE", "CS", pipeline->shaderHash)) return E_FAIL;
     pipeline->compute = true;
     if (Cfg().diagnosticRenderTrace) {
         auto& stats = TraceStats();

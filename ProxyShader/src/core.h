@@ -62,6 +62,20 @@ struct Config {
     bool traceCallers = false;
     bool diagnosticRenderTrace = false;
     bool crashDiagnostics = false;
+    bool experimentFailOnMissingShader = false;
+    bool skipShaderPairEnabled = false;
+    uint64_t skipShaderPairVs = 0;
+    uint64_t skipShaderPairPs = 0;
+    // MVP draw-audit + trio condiviso (root-bind log, PSO-log, audit).
+    // Default storico: i log root-bind e PSO restano attivi per questa coppia,
+    // indipendentemente da diagAuditEnabled.
+    uint64_t diagTargetVs = 0x20e0826b236597a1ULL;
+    uint64_t diagTargetPs0 = 0x44b0a992c2304254ULL;
+    uint64_t diagTargetPs1 = 0xd77600bde0076c33ULL;
+    bool diagAuditEnabled = false;
+    UINT diagAuditEventCap = 64;
+    bool hotReloadEnabled = false;
+    DWORD hotReloadIntervalMs = 750;
     UINT shaderModel = 0x51;    // D3D_SHADER_MODEL riportato al gioco
     bool dumpShaders = true;
 };

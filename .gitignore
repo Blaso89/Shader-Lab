@@ -2,19 +2,22 @@ node_modules/
 dist/
 .vscode/
 .bridgecode/
+ProxyShader/*
+!ProxyShader/CMakeLists.txt
+!ProxyShader/generated/
+ProxyShader/generated/*
+!ProxyShader/generated/*.inc
+!ProxyShader/src/
+ProxyShader/src/*
+!ProxyShader/src/*.cpp
+!ProxyShader/src/*.h
+!ProxyShader/src/*.def
+!ProxyShader/tests/
+ProxyShader/tests/*
+!ProxyShader/tests/*.cpp
+!ProxyShader/tools/
+# Keep old local build and evidence artifacts out of the repo after the source moves.
 d3d12on11/*
-!d3d12on11/CMakeLists.txt
-!d3d12on11/generated/
-d3d12on11/generated/*
-!d3d12on11/generated/*.inc
-!d3d12on11/src/
-d3d12on11/src/*
-!d3d12on11/src/*.cpp
-!d3d12on11/src/*.h
-!d3d12on11/src/*.def
-!d3d12on11/tests/
-d3d12on11/tests/*
-!d3d12on11/tests/*.cpp
 samples/
 /build/
 
@@ -23,6 +26,9 @@ samples/
 *.cso
 *.bin
 *.log
+*.py[cod]
+__pycache__/
+!ProxyShader/tools/LiveFrameMonitor/fixtures/sample_live_stream.log
 *.vsix
 .mcp-status.json
 .mcp-task-history.jsonl

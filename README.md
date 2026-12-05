@@ -147,7 +147,18 @@ Con `bufferMode: "typed"` i buffer restano `Buffer<uint4>` in stile Vulkan: scon
 
 ## Stato dello Step 2 (proxy D3D12→D3D11) — PROTOTIPO PARZIALE
 
-`d3d12on11/` compila ora due proxy Windows x64, `d3d12.dll` e `dxgi.dll`. Il livello D3D12 crea
+### Sorgente canonico del proxy Hela
+
+L'unica sorgente autorevole e modificabile del proxy è `ProxyShader/` in questo repository.
+Nuove funzionalità, fix, diagnostica, test e utility vanno aggiunti qui; non applicare patch
+alle copie o agli snapshot del proxy presenti in `Hela-Export` o in altre directory. I tool
+specifici Hela sono versionati sotto `ProxyShader/tools/`, con i test in `ProxyShader/tests/`.
+Le copie esterne possono essere usate come evidenza o archivio, mai come sorgente di build.
+Per registrare `heap_live`, `CreateDescriptorHeap OK` e `CreateRenderTargetView OK`, abilita
+`diagnostic_render_trace=1` in `d3d12on11.ini` oppure imposta
+`D3D12ON11_DIAGNOSTIC_RENDER_TRACE=1`.
+
+`ProxyShader/` compila ora due proxy Windows x64, `d3d12.dll` e `dxgi.dll`. Il livello D3D12 crea
 un device D3D11, traduce risorse committed di base, heap descriptor e un sottoinsieme di command
 list/queue; supporta root signature, binding e PSO quando gli shader sono DXBC SM5 o esistono
 override `.cso` corrispondenti. Il livello DXGI inoltra le factory e crea wrapper per le swapchain,
@@ -175,9 +186,9 @@ di destinazione nel readback; una draw graphics SM5 su swapchain nascosta; creaz
 factory DXGI; e il ciclo `GetBuffer` → `Present` → `ResizeBuffers`. Build e test su Windows:
 
 ```powershell
-cmake -S d3d12on11 -B d3d12on11/build -A x64
-cmake --build d3d12on11/build --config Release
-ctest --test-dir d3d12on11/build -C Release --output-on-failure
+cmake -S ProxyShader -B ProxyShader/build -A x64
+cmake --build ProxyShader/build --config Release
+ctest --test-dir ProxyShader/build -C Release --output-on-failure
 ```
 
 `d3d12on11_queue_clock_smoke` verifica la frequenza, due campioni GPU/CPU monotoni e la gestione
@@ -251,7 +262,7 @@ Wave Ops e atomiche Int64 su risorse tipizzate per verificare se il gioco supera
 È una simulazione deliberata di capability non implementate: usarla solo in test, poi riportarla a `0`;
 non distribuirla né considerarla compatibilità reale. `ResourceBarrier` di transizione è ancora ignorato e viene segnalato. Il log
 aiuta a individuare il primo blocco, ma non rende sicura l'esecuzione di un renderer non compatibile.
-Nel bundle locale `d3d12on11/build/first-test` sono predisposti gli override SM5 per i campioni Hela
+Nel bundle locale `ProxyShader/build/first-test` sono predisposti gli override SM5 per i campioni Hela
 VS e CS e la mappa `b:3:0` → `b5`. È un pacchetto di diagnostica limitato: il PS Nanite del report
 non è convertibile e gli altri shader non hanno override; non è una build compatibile con il gioco.
 Il target `d3d12on11_shader_override_smoke` verifica il lookup degli override CS/VS con i DXIL

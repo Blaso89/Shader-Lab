@@ -546,6 +546,19 @@ void STDMETHODCALLTYPE Device::CreateRenderTargetView(ID3D12Resource* sourceReso
     }
     descriptor.kind = DKind::RTV;
     RememberResource(descriptor, resource);
+    if (Cfg().diagnosticRenderTrace) {
+        UINT descriptorIndex = UINT_MAX;
+        DescriptorHeap* heap = FindHeapByCpu(handle.ptr, &descriptorIndex);
+        Log("[RENDER_TRACE] [tid=%lu] CreateRenderTargetView OK rtv=%p handle=%p "
+            "heap=%p heap_index=%u resource=%p backing=%p format=%u "
+            "view_dimension=%u desc_default=%u hr=0x%08lx",
+            GetCurrentThreadId(), descriptor.rtv.Get(),
+            reinterpret_cast<void*>(handle.ptr), heap, descriptorIndex, resource,
+            resource->Raw(),
+            static_cast<unsigned int>(source ? source->Format : resource->desc.Format),
+            source ? static_cast<unsigned int>(source->ViewDimension) : 0u,
+            source ? 0u : 1u, result);
+    }
     Store(handle, std::move(descriptor));
 }
 

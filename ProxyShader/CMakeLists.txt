@@ -62,6 +62,12 @@ if(BUILD_TESTING)
   add_test(NAME d3d12on11_smoke COMMAND d3d12on11_smoke)
   set_tests_properties(d3d12on11_smoke PROPERTIES ENVIRONMENT "D3D12ON11_SHADER_MODEL=6_7")
 
+  add_executable(d3d12on11_adapter_luid_smoke tests/adapter_luid_smoke.cpp)
+  target_compile_features(d3d12on11_adapter_luid_smoke PRIVATE cxx_std_17)
+  target_compile_definitions(d3d12on11_adapter_luid_smoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_link_libraries(d3d12on11_adapter_luid_smoke PRIVATE d3d12)
+  add_test(NAME d3d12on11_adapter_luid_smoke COMMAND d3d12on11_adapter_luid_smoke)
+
   add_executable(dxgi_proxy_smoke tests/dxgi_smoke.cpp)
   target_compile_features(dxgi_proxy_smoke PRIVATE cxx_std_17)
   target_compile_definitions(dxgi_proxy_smoke PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -112,4 +118,19 @@ if(BUILD_TESTING)
   target_include_directories(d3d12on11_shader_use_ledger_smoke PRIVATE src)
   add_test(NAME d3d12on11_shader_use_ledger_smoke
     COMMAND d3d12on11_shader_use_ledger_smoke)
+
+  add_executable(d3d12on11_hot_reload_budget_smoke tests/hot_reload_budget_smoke.cpp)
+  target_compile_features(d3d12on11_hot_reload_budget_smoke PRIVATE cxx_std_17)
+  target_include_directories(d3d12on11_hot_reload_budget_smoke PRIVATE src)
+  add_test(NAME d3d12on11_hot_reload_budget_smoke
+    COMMAND d3d12on11_hot_reload_budget_smoke)
+
+  add_executable(d3d12on11_diag_shader_pair_config_smoke
+    tests/diag_shader_pair_config_smoke.cpp)
+  target_compile_features(d3d12on11_diag_shader_pair_config_smoke PRIVATE cxx_std_17)
+  target_compile_definitions(d3d12on11_diag_shader_pair_config_smoke
+    PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_include_directories(d3d12on11_diag_shader_pair_config_smoke PRIVATE src)
+  add_test(NAME d3d12on11_diag_shader_pair_config_smoke
+    COMMAND d3d12on11_diag_shader_pair_config_smoke)
 endif()

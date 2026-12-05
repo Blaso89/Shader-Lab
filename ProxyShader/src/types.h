@@ -183,10 +183,15 @@ struct PipelineState : Stub_ID3D12PipelineState {
     Ptr<ID3D11RasterizerState> rs; Ptr<ID3D11BlendState> bs; Ptr<ID3D11DepthStencilState> dss;
     UINT sampleMask = 0xffffffffu;
     Ptr<IUnknown> rootSig;
+    std::vector<D3D12_INPUT_ELEMENT_DESC> cachedInputElements;
+    std::vector<std::string> cachedSemanticNames;
+    ULONGLONG nextReloadCheckTick = 0;
     using Stub_ID3D12PipelineState::Stub_ID3D12PipelineState;
     static HRESULT CreateGraphics(Device* d, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, PipelineState** out);
     static HRESULT CreateCompute(Device* d, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, PipelineState** out);
 };
+bool TryHotReloadPipeline(PipelineState* pipeline);
+void ResetHotReloadBudgetForFrame();
 
 struct CommandSignature : Stub_ID3D12CommandSignature {
     D3D12_INDIRECT_ARGUMENT_TYPE argumentType;
@@ -236,6 +241,10 @@ struct ExecState {
     UINT graphicsMissingShaderStages = 0;
     UINT computeMissingShaderStages = 0;
     uintptr_t graphicsPipelineIdentity = 0;
+    PipelineState* activeComputePipeline = nullptr;
+    Ptr<IUnknown> activeComputePipelineKeep;
+    PipelineState* activeGraphicsPipeline = nullptr;
+    Ptr<IUnknown> activeGraphicsPipelineKeep;
     uint64_t graphicsShaderHash = 0;
     uint64_t graphicsPixelShaderHash = 0;
     uint64_t graphicsGeometryShaderHash = 0;

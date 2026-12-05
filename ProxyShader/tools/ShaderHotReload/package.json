@@ -1,0 +1,11 @@
+{
+  "name": "hela-shaderforge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Satellite di hot-reload shader DXIL-to-SM5 per Hela",
+  "scripts": {
+    "start": "node watch.mjs",
+    "test": "node --test watch.test.mjs"
+  }
+}
